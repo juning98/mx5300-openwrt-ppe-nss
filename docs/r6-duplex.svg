@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="570" viewBox="0 0 1120 570" role="img" aria-labelledby="title desc">
+<title id="title">MX5300 R6 双向吞吐与本地网关延迟</title>
+<desc id="desc">五个连续的四流双向阶段。两次不限速阶段之间依次测试每方向 440、450、460 Mbps。长条为上行和下行吞吐，橙色圆点为成功探测的 P95。</desc>
+<style>text {font-family: "Microsoft YaHei","PingFang SC","Noto Sans CJK SC","WenQuanYi Micro Hei",sans-serif;font-variant-numeric:tabular-nums}</style>
+<rect x="0.00" y="0" width="1120.00" height="570" fill="#ffffff" rx="15"/>
+<text x="36.00" y="44" font-size="17" fill="#1b51a3" font-weight="700" text-anchor="start">MX5300   /   R6</text>
+<text x="1084.00" y="44" font-size="16" fill="#435672" font-weight="400" text-anchor="end">5 GHz   ·   80 MHz   ·   TCP   ·   每段 25 秒</text>
+<text x="36.00" y="92" font-size="29" fill="#12233e" font-weight="700" text-anchor="start">双向满载时，下载份额变小，网关延迟上升</text>
+<text x="36.00" y="128" font-size="17" fill="#435672" font-weight="400" text-anchor="start">同一轮四流双向测试，按时间顺序排列。只在发送端控制速率，路由器设置保持不变。</text>
+<text x="36.00" y="179" font-size="16" fill="#435672" font-weight="700" text-anchor="start">每方向目标</text>
+<rect x="193.00" y="165" width="14.00" height="14" fill="#1b51a3" rx="3"/>
+<text x="214.00" y="178" font-size="16" fill="#1b51a3" font-weight="700" text-anchor="start">上传</text>
+<rect x="273.00" y="165" width="14.00" height="14" fill="#00766b" rx="3"/>
+<text x="294.00" y="178" font-size="16" fill="#00766b" font-weight="700" text-anchor="start">下载</text>
+<text x="349.00" y="178" font-size="15" fill="#435672" font-weight="400" text-anchor="start">接收端 Mbps</text>
+<text x="710.00" y="179" font-size="16" fill="#435672" font-weight="700" text-anchor="end">合计</text>
+<text x="760.00" y="179" font-size="16" fill="#ae450e" font-weight="700" text-anchor="start">网关 RTT P95</text>
+<text x="1078.00" y="179" font-size="16" fill="#435672" font-weight="700" text-anchor="end">未成功</text>
+<rect x="36.00" y="195" width="1048.00" height="1" fill="#dbe4ee" rx="0"/>
+<text x="36.00" y="231" font-size="17" fill="#12233e" font-weight="700" text-anchor="start">不限速 · 前</text>
+<rect x="193.00" y="209" width="435.00" height="32" fill="#e6edf5" rx="3"/>
+<rect x="193.00" y="209" width="355.53" height="32" fill="#1b51a3" rx="2"/>
+<text x="370.76" y="230" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">817.3</text>
+<rect x="548.53" y="209" width="61.65" height="32" fill="#00766b" rx="2"/>
+<text x="579.35" y="230" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">141.7</text>
+<text x="710.00" y="231" font-size="17" fill="#12233e" font-weight="700" text-anchor="end">959.0</text>
+<rect x="760.00" y="224" width="150.00" height="3" fill="#e7ebf1" rx="0"/>
+<rect x="760.00" y="224" width="144.00" height="3" fill="#e9ad84" rx="0"/>
+<circle cx="904.00" cy="225" r="6" fill="#ae450e"/>
+<text x="991.00" y="231" font-size="16" fill="#ae450e" font-weight="700" text-anchor="end">192 ms</text>
+<text x="1078.00" y="231" font-size="16" fill="#435672" font-weight="400" text-anchor="end">2</text>
+<rect x="24.00" y="253" width="1072.00" height="53" fill="#f1f8f8" rx="0"/>
+<text x="36.00" y="285" font-size="17" fill="#12233e" font-weight="700" text-anchor="start">440 Mbps</text>
+<rect x="193.00" y="263" width="435.00" height="32" fill="#e6edf5" rx="3"/>
+<rect x="193.00" y="263" width="191.26" height="32" fill="#1b51a3" rx="2"/>
+<text x="288.63" y="284" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">439.7</text>
+<rect x="384.26" y="263" width="191.15" height="32" fill="#00766b" rx="2"/>
+<text x="479.84" y="284" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">439.4</text>
+<text x="710.00" y="285" font-size="17" fill="#12233e" font-weight="700" text-anchor="end">879.1</text>
+<rect x="760.00" y="278" width="150.00" height="3" fill="#e7ebf1" rx="0"/>
+<rect x="760.00" y="278" width="20.25" height="3" fill="#e9ad84" rx="0"/>
+<circle cx="780.25" cy="279" r="6" fill="#ae450e"/>
+<text x="991.00" y="285" font-size="16" fill="#ae450e" font-weight="700" text-anchor="end">27 ms</text>
+<text x="1078.00" y="285" font-size="16" fill="#435672" font-weight="400" text-anchor="end">0</text>
+<rect x="24.00" y="307" width="1072.00" height="53" fill="#f1f8f8" rx="0"/>
+<text x="36.00" y="339" font-size="17" fill="#12233e" font-weight="700" text-anchor="start">450 Mbps</text>
+<rect x="193.00" y="317" width="435.00" height="32" fill="#e6edf5" rx="3"/>
+<rect x="193.00" y="317" width="195.69" height="32" fill="#1b51a3" rx="2"/>
+<text x="290.84" y="338" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">449.9</text>
+<rect x="388.69" y="317" width="195.56" height="32" fill="#00766b" rx="2"/>
+<text x="486.47" y="338" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">449.6</text>
+<text x="710.00" y="339" font-size="17" fill="#12233e" font-weight="700" text-anchor="end">899.4</text>
+<rect x="760.00" y="332" width="150.00" height="3" fill="#e7ebf1" rx="0"/>
+<rect x="760.00" y="332" width="18.75" height="3" fill="#e9ad84" rx="0"/>
+<circle cx="778.75" cy="333" r="6" fill="#ae450e"/>
+<text x="991.00" y="339" font-size="16" fill="#ae450e" font-weight="700" text-anchor="end">25 ms</text>
+<text x="1078.00" y="339" font-size="16" fill="#435672" font-weight="400" text-anchor="end">0</text>
+<rect x="24.00" y="361" width="1072.00" height="53" fill="#f1f8f8" rx="0"/>
+<text x="36.00" y="393" font-size="17" fill="#12233e" font-weight="700" text-anchor="start">460 Mbps</text>
+<rect x="193.00" y="371" width="435.00" height="32" fill="#e6edf5" rx="3"/>
+<rect x="193.00" y="371" width="200.00" height="32" fill="#1b51a3" rx="2"/>
+<text x="293.00" y="392" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">459.8</text>
+<rect x="393.00" y="371" width="199.88" height="32" fill="#00766b" rx="2"/>
+<text x="492.94" y="392" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">459.5</text>
+<text x="710.00" y="393" font-size="17" fill="#12233e" font-weight="700" text-anchor="end">919.3</text>
+<rect x="760.00" y="386" width="150.00" height="3" fill="#e7ebf1" rx="0"/>
+<rect x="760.00" y="386" width="21.00" height="3" fill="#e9ad84" rx="0"/>
+<circle cx="781.00" cy="387" r="6" fill="#ae450e"/>
+<text x="991.00" y="393" font-size="16" fill="#ae450e" font-weight="700" text-anchor="end">28 ms</text>
+<text x="1078.00" y="393" font-size="16" fill="#435672" font-weight="400" text-anchor="end">0</text>
+<text x="36.00" y="447" font-size="17" fill="#12233e" font-weight="700" text-anchor="start">不限速 · 后</text>
+<rect x="193.00" y="425" width="435.00" height="32" fill="#e6edf5" rx="3"/>
+<rect x="193.00" y="425" width="346.87" height="32" fill="#1b51a3" rx="2"/>
+<text x="366.44" y="446" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">797.4</text>
+<rect x="539.87" y="425" width="72.96" height="32" fill="#00766b" rx="2"/>
+<text x="576.35" y="446" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">167.7</text>
+<text x="710.00" y="447" font-size="17" fill="#12233e" font-weight="700" text-anchor="end">965.1</text>
+<rect x="760.00" y="440" width="150.00" height="3" fill="#e7ebf1" rx="0"/>
+<rect x="760.00" y="440" width="136.50" height="3" fill="#e9ad84" rx="0"/>
+<circle cx="896.50" cy="441" r="6" fill="#ae450e"/>
+<text x="991.00" y="447" font-size="16" fill="#ae450e" font-weight="700" text-anchor="end">182 ms</text>
+<text x="1078.00" y="447" font-size="16" fill="#435672" font-weight="400" text-anchor="end">0</text>
+<rect x="36.00" y="474" width="1048.00" height="1" fill="#dbe4ee" rx="0"/>
+<text x="36.00" y="508" font-size="16" fill="#435672" font-weight="400" text-anchor="start">延迟仅统计成功回复。末列为未收到成功回复的次数，单次超时设置为 2,000 ms。</text>
+<text x="36.00" y="538" font-size="15" fill="#73829a" font-weight="400" text-anchor="start">仅展示一次对照，负载总量与方向比例同时变化。各项单独四舍五入。</text>
+<text x="1084.00" y="538" font-size="15" fill="#435672" font-weight="400" text-anchor="end">R6-matched   /   wifi.csv</text>
+</svg>

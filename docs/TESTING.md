@@ -7,10 +7,12 @@
 ```sh
 python3 -B tests/audit.py
 python3 -B tests/summary.py
+python3 -B tests/overhead.py
+python3 -B scripts/plot.py --check
 node tests/view.js
 ```
 
-分别检查精简后保留的接口、语法与默认配置，48 个实测阶段的数值和边界，以及模拟 LuCI 中的数据回退、计数重置、查询权限、手动刷新、可见性、并发与离页行为。模拟页面不能覆盖所有浏览器或实际主题。
+分别检查精简后保留的接口、语法与默认配置，48 个实测阶段的数值和边界、600 个快照归并后的统计开销、首页图表与 CSV 的一致性，以及模拟 LuCI 中的数据回退、计数重置、查询权限、手动刷新、可见性、并发与离页行为。模拟页面不能覆盖所有浏览器或实际主题。
 
 ## 2. 在编译结果上运行
 

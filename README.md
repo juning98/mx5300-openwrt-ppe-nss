@@ -14,12 +14,18 @@
 
 R6 低负载时，到本地网关的 960 次探测全部成功，P95 为 2 ms。四流同时收发时，三轮成功探测的 P95 中位数升到 207 ms，下载只分到约 20%。另有一台 2.4 GHz 终端周期性重连。单台设备的短时结果无法覆盖所有家庭、终端和宽带线路。
 
+![R6 五个连续的双向对照，下载份额与延迟随负载变化](docs/r6-duplex.svg)
+
+上图为同一轮发送端控速对照。所有轮次见[脱敏表格](docs/data/wifi.csv)。另用 600 个快照[复算 R6 统计开销](docs/OVERHEAD.md)，通知分类约每秒 755 次，发流前后差异很小。
+
 ## 快速复核
 
-使用 Linux、Python 3 和 Node.js，在仓库根目录运行。以下三条命令不连接路由器。
+使用 Linux、Python 3 和 Node.js，在仓库根目录运行。以下命令不连接路由器。
 
 ```sh
 python3 -B tests/summary.py
+python3 -B tests/overhead.py
+python3 -B scripts/plot.py --check
 python3 -B tests/audit.py
 node tests/view.js
 ```
