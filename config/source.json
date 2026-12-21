@@ -1,0 +1,7 @@
+{
+  "openwrt": ["JuliusBairaktaris/openwrt-ppe-nss", "618dace8e8c48f0ffbc206ba30a314d2915bc13d"],
+  "packages": ["openwrt/packages", "38964b237e86f50b710b6784c883f0235d6435dd"],
+  "luci": ["JuliusBairaktaris/luci", "f097decc5cf848c81b28db5ffd3f1470847d0004"],
+  "nss": ["JuliusBairaktaris/nss-packages", "1f60d7e9409930bbd298eae1831c5b76d21eb1d2"],
+  "routing": ["openwrt/routing", "ea8633da9c461a9bdc62a0323439d31180762e03"]
+}

@@ -1,0 +1,9 @@
+# Called after the configuration archive has been restored by 80_mount_root
+# and before 82_config_generate creates network on a clean installation.
+mx5300_mark_restored() {
+	[ "$(cat /tmp/sysinfo/board_name)" = linksys,mx5300 ] || return 0
+	if [ -s /etc/config/network ] || [ -f /sysupgrade.tgz ] || [ -f /tmp/sysupgrade.tar ]; then
+		: > /tmp/mx5300-keep
+	fi
+}
+boot_hook_add preinit_main mx5300_mark_restored

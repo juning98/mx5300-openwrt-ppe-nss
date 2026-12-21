@@ -1,0 +1,14 @@
+-apk-mbedtls apk-openssl
+-libustream-mbedtls libustream-openssl
+-wpad-basic-mbedtls wpad-openssl
+dropbear openssh-sftp-server
+luci luci-ssl-openssl luci-app-package-manager luci-proto-ipv6 luci-proto-wireguard
+luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn luci-i18n-package-manager-zh-cn luci-i18n-sqm-zh-cn
+zoneinfo-asia
+kmod-nss-wifi-drv nss-firmware nss-firmware-ipq807x kmod-nft-bridge kmod-nf-conntrack-netlink
+qca-ppe-qos luci-app-qca-ppe-qos sqm-scripts luci-app-sqm tc-tiny dcb devlink
+kmod-sched-act-vlan kmod-sched-red
+ip-bridge ethtool-full htop iperf3 tcpdump conntrack
+wireguard-tools kmod-wireguard
+block-mount kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-exfat kmod-fs-vfat kmod-fs-ntfs3 kmod-nls-cp437 kmod-nls-iso8859-1 kmod-nls-utf8
+kmod-pstore kmod-ramoops

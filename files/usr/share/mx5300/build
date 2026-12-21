@@ -1,0 +1,6 @@
+MX5300 PPE+NSS 216960-R7
+NSS.FW.12.5-210-HK.R
+Linux 7.3.8
+kmod-nss-wifi-drv 7.3.8-r6
+kmod-ath11k 7.3.8.7.2-r25
+wifi-scripts 1.0-r7

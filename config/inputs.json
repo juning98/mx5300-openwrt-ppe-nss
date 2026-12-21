@@ -1,0 +1,102 @@
+{
+  "config-ipq807x-6m-kernel.buildinfo": {
+    "sha256": "b7e124a0a0dc2e300cc513eab3b1443129abf2572543a0ee8a27504a5ba3d141",
+    "url": "https://github.com/JuliusBairaktaris/Qualcommax_NSS_Builder/releases/download/ppe-nss-20261214T151905Z-49320005212/config-ipq807x-6m-kernel.buildinfo"
+  },
+  "extra/conntrack-1.4.8-r1.apk": {
+    "sha256": "20465884075372fc7a183964ab9bd7d931a1e7a28b29840c3801772a4441b81b",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/packages/conntrack-1.4.8-r1.apk"
+  },
+  "extra/ip-bridge-7.3.0-r1.apk": {
+    "sha256": "d0b7b13924f520d0ccbdcc73ec038bf44dbfb54f27cf24a0867fe6d552e7f660",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/base/ip-bridge-7.3.0-r1.apk"
+  },
+  "extra/libnetfilter-conntrack3-1.1.1-r1.apk": {
+    "sha256": "f706ff816724485c9842b1ad9cdb542f8d4298c5d8c86eb35d1994e62545d1eb",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/base/libnetfilter-conntrack3-1.1.1-r1.apk"
+  },
+  "extra/libnetfilter-cthelper0-1.0.0-r2.apk": {
+    "sha256": "17c520613427e26f349a5da25f9b1020ccb4dec92e6e628823b11ef48a371d5d",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/packages/libnetfilter-cthelper0-1.0.0-r2.apk"
+  },
+  "extra/libnetfilter-cttimeout1-1.0.0-r2.apk": {
+    "sha256": "f71f8bf3de8c4cee6998fb44614485554c5242faa90aadfc032d852ebc7af121",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/packages/libnetfilter-cttimeout1-1.0.0-r2.apk"
+  },
+  "extra/libnetfilter-queue1-1.0.5-r4.apk": {
+    "sha256": "919c8f5f0c7239bc3c9ed2f18d3fe6e9f287e4a7d805e0fb8b7ec091cfaba7b9",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/packages/libnetfilter-queue1-1.0.5-r4.apk"
+  },
+  "extra/libnfnetlink0-1.0.2-r1.apk": {
+    "sha256": "a2d57a3cf7e18286f12649422a3064f484aff3156b52c27b0fe8b2a7d998f5ed",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/base/libnfnetlink0-1.0.2-r1.apk"
+  },
+  "extra/libpcap1-1.11.1-r1.apk": {
+    "sha256": "34be381c46b9c12299d8c0f5f1db6c777271741b3ff0d71edf789a7c08e50e98",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/base/libpcap1-1.11.1-r1.apk"
+  },
+  "extra/luci-i18n-base-zh-cn-26.348.69566~cd08d96.apk": {
+    "sha256": "758d27f44dad05f77f13ef7887550bb388c0b21540b6d5e83b7ebaa2140764e8",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/luci/luci-i18n-base-zh-cn-26.348.69566~cd08d96.apk"
+  },
+  "extra/luci-i18n-firewall-zh-cn-26.348.69566~cd08d96.apk": {
+    "sha256": "5a1da8cd87d9b7f36bae521d604285efc44ead73b3777bff73189ad93480c4ae",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/luci/luci-i18n-firewall-zh-cn-26.348.69566~cd08d96.apk"
+  },
+  "extra/luci-i18n-package-manager-zh-cn-26.348.69566~cd08d96.apk": {
+    "sha256": "d991eb36828705ac6e63dfb7091abfedc1a532a90ba359c1f889e41fab96a079",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/luci/luci-i18n-package-manager-zh-cn-26.348.69566~cd08d96.apk"
+  },
+  "extra/luci-i18n-sqm-zh-cn-26.348.69566~cd08d96.apk": {
+    "sha256": "576787d0f03b75021786ab4c329db9f4ac7bb75766e5078d117b4e5ecd05511f",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/luci/luci-i18n-sqm-zh-cn-26.348.69566~cd08d96.apk"
+  },
+  "extra/luci-proto-wireguard-26.348.69566~cd08d96.apk": {
+    "sha256": "95515950da3d9dd6a240697bdc5dfd08f59371403d559325499338c74cc13903",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/luci/luci-proto-wireguard-26.348.69566~cd08d96.apk"
+  },
+  "extra/resolveip-2.apk": {
+    "sha256": "c3df6032d6b29352daac914e9374c50d6e21f2166537a430427df1686aadaf02",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/base/resolveip-2.apk"
+  },
+  "extra/tcpdump-4.99.7-r1.apk": {
+    "sha256": "1ce1aaaefb3d4ddd60e4d111168991c87ac6f669938a4f3d0c81530963864492",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/base/tcpdump-4.99.7-r1.apk"
+  },
+  "extra/wireguard-tools-1.0.20260223-r5.apk": {
+    "sha256": "6a480c95f078bedb575634fc240d2ab80332be16942215d0c68626c31a8385a0",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/base/wireguard-tools-1.0.20260223-r5.apk"
+  },
+  "extra/zoneinfo-asia-2026f-r1.apk": {
+    "sha256": "929105e6105c54d133b3f8663f5e441ea58d1765a59f56f136f3ae807276b051",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/packages/zoneinfo-asia-2026f-r1.apk"
+  },
+  "extra/zoneinfo-core-2026f-r1.apk": {
+    "sha256": "b18e232f6d55b1f0f9226f229d94cfa04fc4afd780dd6f869f9ed2f73963c022",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/packages/zoneinfo-core-2026f-r1.apk"
+  },
+  "imagebuilder-ipq807x-6m-kernel.tar.zst": {
+    "sha256": "533b26646b9f24ed481c139acde077cf079847a494f824c5b63af3dd9d4e7edb",
+    "url": "https://github.com/JuliusBairaktaris/Qualcommax_NSS_Builder/releases/download/ppe-nss-20261214T151905Z-49320005212/imagebuilder-ipq807x-6m-kernel.tar.zst"
+  },
+  "openwrt-toolchain-qualcommax-ipq807x_gcc-15.3.0_musl.Linux-x86_64.tar.zst": {
+    "sha256": "77223ece514056da8bf2c372a191fd82ae1d4659d84076724a8f95ad6329ced2",
+    "url": "https://downloads.openwrt.org/snapshots/targets/qualcommax/ipq807x/openwrt-toolchain-qualcommax-ipq807x_gcc-15.3.0_musl.Linux-x86_64.tar.zst"
+  },
+  "ppenss.adb": {
+    "sha256": "313e732d7330a6d603506b675cc280fe335570c5cf404c4da5ef21b969a74a7e",
+    "url": "https://ppenss.github.io/ppe-nss-20261214T151905Z-49320005212/ipq807x-6m-kernel/packages.adb"
+  },
+  "signed/base/packages.adb": {
+    "sha256": "1b698fe55851301f5fa7d6540999a4338a2994921f380ea4f5eee6b7440a44ce",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/base/packages.adb"
+  },
+  "signed/luci/packages.adb": {
+    "sha256": "2e7f72d9858577a7fa2aeeeb447eff8a877c15266e2741d44d2d2359320cc7e1",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/luci/packages.adb"
+  },
+  "signed/packages/packages.adb": {
+    "sha256": "0f5345354080b9ab21ca1b00ef083c19987dfc23d6f99577fb288a3c68776d38",
+    "url": "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/packages/packages.adb"
+  }
+}

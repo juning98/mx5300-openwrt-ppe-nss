@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
+*.set text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+*.csv text eol=lf

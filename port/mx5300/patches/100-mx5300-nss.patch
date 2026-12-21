@@ -1,0 +1,3838 @@
+--- a/package/kernel/nss-wifi-drv/files/nss-wifi.init
++++ b/package/kernel/nss-wifi-drv/files/nss-wifi.init
+@@ -29,6 +29,69 @@
+ 	modprobe ath11k_pci 2>/dev/null
+ }
+ 
++# The ath11k AHB driver allocates wiphys in pdev index order.
++# Look only under that platform driver. PCI ath10k may have taken phy0.
++mx5300_band_index() {
++	local dir name idx band rows count
++	rows=
++	count=0
++	for dir in /sys/bus/platform/drivers/ath11k/*/ieee80211/phy*; do
++		[ -r "$dir/index" ] || continue
++		name=$(basename "$dir")
++		idx=$(cat "$dir/index") || return 1
++		case "$idx" in ''|*[!0-9]*) return 1;; esac
++		band=$(iw phy "$name" info 2>/dev/null | awk '
++			$1 == "*" && $3 == "MHz" {
++				if ($2 >= 2400 && $2 < 2500) a=1
++				if ($2 >= 4900 && $2 < 5925) b=1
++			}
++			END { if (a && !b) print 2; else if (b && !a) print 5 }
++		')
++		case "$band" in 2|5) ;; *) return 1;; esac
++		rows="$rows $idx $band"
++		count=$((count+1))
++	done
++	[ "$count" = 2 ] || return 1
++	set -- $rows
++	[ "$1" -ne "$3" ] && [ "$2" != "$4" ] || return 1
++	if [ "$1" -lt "$3" ]; then
++		[ "$2" = 2 ] && echo 0 || echo 1
++	else
++		[ "$4" = 2 ] && echo 0 || echo 1
++	fi
++}
++
++mx5300_set_bands() {
++	local id param path
++	[ "$(cat /tmp/sysinfo/board_name)" = linksys,mx5300 ] || return 0
++	path=/sys/module/nss_wifi_drv/parameters/mx5300_2g
++	[ -w "$path" ] || return 0
++	for param in $(uci -q get nss-wifi.general.param); do
++		case "$param" in mx5300_2g=*) return 0;; esac
++	done
++	if id=$(mx5300_band_index) && printf '%s' "$id" > "$path"; then
++		return 0
++	else
++		logger -t nss-wifi "MX5300 wiphy capabilities unavailable, using 216960 band order"
++	fi
++}
++
++# A running core can still have failed the internal WIFILI attach.
++# Read only the passive health file here, never start the instance twice.
++mx5300_check_instance() {
++	local line
++	[ "$(cat /tmp/sysinfo/board_name)" = linksys,mx5300 ] || return 0
++	[ -r "$1/pressure" ] || return 0
++	line=$(grep '^mx_profile revision 216960 target 1 ' "$1/pressure") || return 0
++	case " $line " in
++		*" start_rc 0 blocked 0 "*) return 0 ;;
++	esac
++	echo "MX5300 internal Wi-Fi offload did not start" > "$PENDING"
++	sync
++	logger -t nss-wifi "NSS core online but WIFILI start failed; keeping host path protection for next boot"
++	return 1
++}
++
+ start_service() {
+ 	local dev dir fw i param qcn want
+ 
+@@ -76,8 +139,8 @@
+ 	fw=$(uci -q get nss-wifi.general.firmware) &&
+ 		printf %s "$fw" > /sys/module/nss_wifi_drv/parameters/firmware
+ 	for param in $(uci -q get nss-wifi.general.param); do
+-		echo "${param#*=}" > "/sys/module/nss_wifi_drv/parameters/${param%%=*}" 2>/dev/null &&
+-			logger -t nss-wifi "$param"
++		echo "${param#*=}" > "/sys/module/nss_wifi_drv/parameters/${param%%=*}" 2>/dev/null ||
++			logger -t nss-wifi "driver parameter rejected"
+ 	done
+ 
+ 	# A radio reads these when it probes, and the bus module is what
+@@ -116,6 +179,7 @@
+ 		i=$((i + 1))
+ 	done
+ 	sleep 3
++	mx5300_set_bands
+ 
+ 	echo 1 > "$dir/boot" || {
+ 		echo "the NSS core would not boot" > "$PENDING"
+@@ -129,6 +193,8 @@
+ 		logger -t nss-wifi "the NSS core did not stay up"
+ 		return 0
+ 	}
++
++	mx5300_check_instance "$dir" || return 0
+ 
+ 	# Cleared only once the board has been up long enough to have survived
+ 	# the bring-up, not when the core reports itself started: a hang
+@@ -136,8 +202,7 @@
+ 	# every boot.
+ 	(sleep 120
+ 	 rm -f "$PENDING"
+-	 sync
+-	 logger -t nss-wifi "bring-up survived, offload stays on for the next boot") &
++	 sync) &
+ }
+ 
+ stop_service() {
+--- a/package/kernel/nss-wifi-drv/files/nss-wifi.uci-defaults
++++ b/package/kernel/nss-wifi-drv/files/nss-wifi.uci-defaults
+@@ -1,4 +1,5 @@
+ #!/bin/sh
++[ -e /tmp/mx5300-keep ] && exit 0
+ # Put the modem's raw-IP devices in fw4's flow table (see the include).
+ 
+ uci -q get firewall.nss_wifi_flowtable >/dev/null && exit 0
+--- a/package/kernel/nss-wifi-drv/src/Makefile
++++ b/package/kernel/nss-wifi-drv/src/Makefile
+@@ -2,7 +2,7 @@
+ 
+ nss-wifi-drv-objs := nss_bridge.o nss_core.o nss_flow.o nss_mc.o nss_meminfo.o \
+ 		     nss_mesh.o nss_msg.o nss_phys.o nss_redir.o nss_ring.o \
+-		     nss_wifili.o
++		     nss_wifili.o nss_pressure.o
+ 
+ ccflags-y += -I$(src)/include
+ ccflags-y += -DCONFIG_NSS_WIFI_DRV=1
+--- a/package/kernel/nss-wifi-drv/src/nss_bridge.c
++++ b/package/kernel/nss-wifi-drv/src/nss_bridge.c
+@@ -71,7 +71,6 @@
+ 	u8 seen;
+ 	u8 state;
+ 	bool moved;
+-	u32 priority;
+ 	u32 timeout;
+ 	unsigned long used;
+ };
+@@ -213,13 +212,13 @@
+ 	}
+ 
+ 	ether_addr_copy(in.dmac, eth_hdr(skb)->h_dest);
++	/* Keep the priority of the packet that was actually seen on this leg. */
++	in.priority = min_t(u32, skb->priority, NSS_BR_MAX_PRIORITY);
+ 	e->dir[dir] = in;
+ 	e->ifindex[dir] = state->in->ifindex;
+ 	master = netdev_master_upper_dev_get_rcu(state->in);
+ 	e->br_ifindex[dir] = master ? master->ifindex : 0;
+ 	ether_addr_copy(e->smac[dir], eth_hdr(skb)->h_source);
+-	if (dir == IP_CT_DIR_ORIGINAL)
+-		e->priority = min_t(u32, skb->priority, NSS_BR_MAX_PRIORITY);
+ 	e->seen |= BIT(dir);
+ 	if (e->seen == (BIT(IP_CT_DIR_ORIGINAL) | BIT(IP_CT_DIR_REPLY))) {
+ 		smp_store_release(&e->state, NSS_BR_READY);
+@@ -294,7 +293,7 @@
+ static void nss_br_push(struct nss_br_conn *e)
+ {
+ 	e->timeout = nf_ct_expires(e->ct);
+-	if (nss_flow_br_add(e->ct, e->dir, e->priority)) {
++	if (nss_flow_br_add(e->ct, e->dir)) {
+ 		nss_br_why[NSS_BR_FIRMWARE]++;
+ 		WRITE_ONCE(e->state, NSS_BR_SKIP);
+ 		return;
+--- a/package/kernel/nss-wifi-drv/src/nss_core.c
++++ b/package/kernel/nss-wifi-drv/src/nss_core.c
+@@ -22,6 +22,7 @@
+ #include <linux/delay.h>
+ #include <linux/firmware.h>
+ #include <linux/io.h>
++#include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -370,6 +371,16 @@
+ 	if (ret)
+ 		return dev_err_probe(core->dev, ret, "no %s\n", name);
+ 
++	/* This exact 12.5 layout was checked in qca-nss0-retail-12.5.bin.
++	 * Size and embedded version identify the build. The image build
++	 * separately verifies the complete file digest.
++	 */
++	memset(&core->mx, 0, sizeof(core->mx));
++	core->mx.target = !core->id && PAGE_SHIFT == 12 &&
++		of_machine_is_compatible("linksys,mx5300") &&
++		fw->size == 836448 &&
++		!memcmp(fw->data + 835220, "Version: NSS.FW.12.5-210-HK.R",
++			sizeof("Version: NSS.FW.12.5-210-HK.R"));
+ 	core->fw = nss_fw_line_find(fw);
+ 	if (!core->fw) {
+ 		dev_err(core->dev, "%s is not a firmware line this driver speaks\n",
+@@ -394,8 +405,7 @@
+ 	memcpy_toio(dst, fw->data, fw->size);
+ 	iounmap(dst);
+ 
+-	dev_info(core->dev, "loaded %s, line %s, %zu bytes at %pa\n", name,
+-		 core->fw->name, fw->size, &core->load_addr);
++	dev_info(core->dev, "loaded %s, line %s\n", name, core->fw->name);
+ out:
+ 	release_firmware(fw);
+ 
+@@ -573,6 +583,7 @@
+ 	 */
+ 	queue_work(system_dfl_wq, &core->edma_reset);
+ 
++	nss_mx_drop_stage(core);
+ 	nss_pbuf_pool_free(core);
+ 	nss_mem_free_all(core);
+ 	clk_bulk_disable_unprepare(NSS_CLK_OWN, &core->clks[NSS_CLK_FABRIC]);
+@@ -583,40 +594,98 @@
+ 	wake_up_var(&core->loaded);
+ }
+ 
+-/* How many empty buffers the firmware may hold, and the ceiling the host's own
+- * refill stops at; the two are one number because they cannot disagree.
+- *
+- * The firmware takes one buffer for every connection it accelerates, to carry
+- * that connection's statistics back, so a pool sized for the exception path
+- * alone stops the flow engines accepting rules once it is spent - the refusal
+- * is a buffer allocation failure and says nothing about the rule. An
+- * unconfigured pool is unbounded the other way: the firmware accepted 82242
+- * buffers, 329 MB of slab on a 411 MB box, within ten seconds of the core
+- * booting. The Wi-Fi data plane's own share of it is declared separately,
+- * through nss_wifi_pool_set(). The ceiling is that share plus the 8192 the
+- * connections and the exception path take; the firmware fills whatever
+- * ceiling it is given, and each buffer costs a 4 KB slab object.
++/* The generic parameters remain usable for non-MX5300 targets and
++ * explicit profiles. Freeze them at core boot. An explicit non-default
++ * budget is never combined with half of the retail settings.
+  */
+ static unsigned int nss_pool_size = 16384;
+ module_param_named(pool_size, nss_pool_size, uint, 0644);
+-MODULE_PARM_DESC(pool_size, "empty buffers the host will lend the firmware");
+-
++MODULE_PARM_DESC(pool_size, "manual ceiling outside the automatic board profile");
+ static unsigned int nss_pool_low = 4352;
+ module_param_named(pool_low, nss_pool_low, uint, 0644);
+-MODULE_PARM_DESC(pool_low, "buffers below which the firmware asks for more");
+-/* The firmware refuses a span narrower than the ring the pool is topped up
+- * through, so the asked-for ceiling is not always the one that takes effect.
+- * The table of lent buffers is sized from the same answer, and is allocated
+- * before the pool is configured.
+- */
+-unsigned int nss_pool_ceiling(void)
+-{
+-	if (nss_pool_low < NSS_RING_ENTRIES)
+-		nss_pool_low = NSS_RING_ENTRIES;
+-	if (nss_pool_size < 2 * nss_pool_low)
+-		nss_pool_size = 2 * nss_pool_low;
+-
+-	return nss_pool_size;
++static unsigned int nss_pbuf_bytes = 3100000;
++module_param_named(pbuf_bytes, nss_pbuf_bytes, uint, 0644);
++static bool nss_mx_oem = true;
++module_param_named(mx5300_oem, nss_mx_oem, bool, 0644);
++MODULE_PARM_DESC(mx5300_oem, "Use Linksys MX5300 216960 resources on the next compatible NSS boot");
++
++/* 4K data slab + 512 bytes of skb overhead per loan, 32 MiB for TX,
++ * page batches and slot arrays, with 128 MiB left to the rest of Linux.
++ * si_mem_available() is in pages, sampled after firmware meminfo.
++ */
++#define NSS_MX_MIN_PAGES (NSS_MX_HIGH + (NSS_MX_HIGH / 8U) + (160U * SZ_1M / 4096U))
++
++static void nss_mx_fallback(struct nss_core *core, int why)
++{
++	struct nss_mx_profile *p = &core->mx;
++
++	nss_mx_drop_stage(core);
++	p->selected = false;
++	p->active = false;
++	p->fallback = why;
++	core->pool_goal = 16384;
++	if (!p->pbuf_attempted)
++		p->pbuf_want = 3100000;
++	WRITE_ONCE(core->pool_size, p->pbuf_attempted ? 16384 : 0);
++	dev_warn(core->dev, "MX5300 216960 fallback %d, generic Wi-Fi budget\n", why);
++}
++
++/* No IRQ or DMA loan exists at this point. Shrink the host table only
++ * before the larger watermark and radio profile have been published.
++ */
++void nss_mx_lent_fallback(struct nss_core *core)
++{
++	core->mx.prepare_rc = -ENOMEM;
++	nss_mx_fallback(core, 6);
++}
++
++static int nss_pool_prepare(struct nss_core *core)
++{
++	struct nss_mx_profile *p = &core->mx;
++	u32 low = READ_ONCE(nss_pool_low), high = READ_ONCE(nss_pool_size);
++
++	WRITE_ONCE(core->pool_size, 0);
++	core->pool_readback = 0;
++	core->low_readback = 0;
++	p->prepare_rc = -ENODATA;
++	p->queue_rc = -ENODATA;
++	p->start_rc = -ENODATA;
++	p->pbuf_rc = -ENODATA;
++	p->set_rc = -ENODATA;
++	p->read_rc = -ENODATA;
++	p->pbuf_want = READ_ONCE(nss_pbuf_bytes);
++	if (low > U32_MAX / 4 || high > U32_MAX / 2)
++		return -EOVERFLOW;
++	core->pool_floor = max_t(u32, low, NSS_RING_ENTRIES);
++	core->pool_goal = max_t(u32, high, 2 * core->pool_floor);
++	if (!p->target || !core->fw || strcmp(core->fw->name, "12.5") ||
++	    !READ_ONCE(nss_mx_oem))
++		return 0;
++	if (!nss_mx_wifi_ready(core) || high != 16384 || low != 4352 ||
++	    p->pbuf_want != 3100000) {
++		p->fallback = 1;
++		dev_warn(core->dev, "MX5300 216960 not used: radio pair or manual settings\n");
++		return 0;
++	}
++	p->avail_kib = (u32)max_t(long, si_mem_available(), 0) * 4;
++	if (totalram_pages() < (SZ_512M >> PAGE_SHIFT) ||
++	    p->avail_kib < NSS_MX_MIN_PAGES * 4) {
++		nss_mx_fallback(core, 2);
++		return 0;
++	}
++
++	/* Reserve all high-order coherent runs before any loans to NSS.
++	 * Only the boot owner touches this private reservation.
++	 */
++	p->prepare_rc = nss_mx_stage_tx(core);
++	if (p->prepare_rc) {
++		nss_mx_fallback(core, 3);
++		return 0;
++	}
++	p->selected = true;
++	p->pbuf_want = NSS_MX_PBUF;
++	core->pool_goal = NSS_MX_HIGH;
++	return 0;
+ }
+ 
+ #define NSS_N2H_RPS_CFG			1
+@@ -649,6 +718,27 @@
+ 	struct nss_cmn_msg cm;
+ 	__be32 payloads;
+ };
++
++/* Some diagnostic exchanges allow a notification as their reply.
++ * Resource changes need an ACK for this interface and command. Preserve
++ * -EPROTO for a real NAK and -EBADMSG for an ambiguous return buffer.
++ */
++int nss_mx_exchange(struct nss_core *core, void *msg, size_t bytes)
++{
++	struct nss_cmn_msg *cm = msg;
++	u32 ifnum = cm->interface, type = cm->type;
++	int ret = nss_msg_send(core, msg, bytes);
++
++	if (!core->mx.target || (!core->mx.selected && !core->mx.active))
++		return ret;
++	if (ret && ret != -EPROTO)
++		return ret;
++	if (cm->version != NSS_HLOS_MESSAGE_VERSION ||
++	    cm->interface != ifnum || cm->type != type ||
++	    (!ret && (cm->response != NSS_CMN_RESPONSE_ACK || cm->error)))
++		return -EBADMSG;
++	return ret;
++}
+ 
+ /* Say what the pool may reach, and stop the refill at the same number.
+  *
+@@ -663,25 +753,20 @@
+ static int nss_pool_set(struct nss_core *core, u32 payloads)
+ {
+ 	struct nss_n2h_water_mark wm = {};
+-	int ret;
+ 
+ 	wm.cm.interface = NSS_INTERFACE_N2H;
+ 	wm.cm.type = NSS_N2H_SET_WATER_MARK;
+-	wm.low_water = cpu_to_be32(nss_pool_low);
++	wm.low_water = cpu_to_be32(core->pool_floor);
+ 	wm.high_water = cpu_to_be32(payloads);
+ 
+-	/* Recorded before the message goes out, because this is the first one
+-	 * after a core boot and the first one is answered late: the firmware
+-	 * takes it and the host's wait expires first. A ceiling left unset by
+-	 * that is a host that lends nothing at all.
+-	 */
+-	core->pool_size = payloads;
+-
+-	ret = nss_msg_send(core, &wm, sizeof(wm));
+-	if (ret)
+-		return ret;
+-
+-	return 0;
++	/* The generic driver's first transaction can return late. On the
++	 * paired profile the initial GET has already primed the transport.
++	 * Do not lift the host cap until the new ceiling is confirmed.
++	 */
++	if (!core->mx.selected)
++		WRITE_ONCE(core->pool_size, payloads);
++
++	return nss_mx_exchange(core, &wm, sizeof(wm));
+ }
+ 
+ /* Spread host-bound frames over the four data queues by flow, as
+@@ -728,20 +813,20 @@
+ 	}
+ }
+ 
+-static void nss_pool_configure(struct nss_core *core)
+-{
+-	struct nss_n2h_payload_info p = {};
+-	int ret;
+-
+-	ret = nss_pool_set(core, nss_pool_ceiling());
+-	dev_info(core->dev, "payload pool set to %u: %d\n", nss_pool_size, ret);
+-
+-	p.cm.interface = NSS_INTERFACE_N2H;
+-	p.cm.type = NSS_N2H_GET_WATER_MARK;
+-	ret = nss_msg_send(core, &p, sizeof(p));
+-	dev_info(core->dev, "payload pool %u low %u high %u: %d\n",
+-		 be32_to_cpu(p.pool_size), be32_to_cpu(p.low_water),
+-		 be32_to_cpu(p.high_water), ret);
++/* Type 15 is a native u32. Type 6, 7 and 8 use big-endian scalars.
++ * Send only to the running core. This is not the 1024-entry TX queue.
++ */
++int nss_mx_queue_limit(struct nss_core *core)
++{
++	struct {
++		struct nss_cmn_msg cm;
++		u32 qlimit;
++	} m = {};
++
++	m.cm.interface = NSS_INTERFACE_N2H;
++	m.cm.type = 15;
++	m.qlimit = NSS_MX_QLIMIT;
++	return nss_mx_exchange(core, &m, sizeof(m.cm) + sizeof(m.qlimit));
+ }
+ 
+ /* Memory the firmware carves its own packet descriptors out of.
+@@ -766,10 +851,6 @@
+ 	u64 vaddr[NSS_N2H_PAGES_PER_MSG];
+ };
+ 
+-static unsigned int nss_pbuf_bytes = 3100000;
+-module_param_named(pbuf_bytes, nss_pbuf_bytes, uint, 0644);
+-MODULE_PARM_DESC(pbuf_bytes, "memory lent for the firmware's packet descriptors");
+-
+ void nss_pbuf_pool_free(struct nss_core *core)
+ {
+ 	u32 i;
+@@ -790,11 +871,15 @@
+ static int nss_pbuf_pool_add(struct nss_core *core, size_t bytes)
+ {
+ 	u32 want = DIV_ROUND_UP(bytes, PAGE_SIZE);
++	u32 acked = 0;
+ 	struct nss_n2h_buf_pool *m;
+ 	int ret = 0;
+ 
++	core->mx.pbuf_attempted = true;
+ 	if (!want)
+ 		return 0;
++	if (core->pbuf_page || core->pbuf_dma || core->pbuf_pages)
++		return -EBUSY;
+ 
+ 	core->pbuf_page = kcalloc(want, sizeof(*core->pbuf_page), GFP_KERNEL);
+ 	core->pbuf_dma = kcalloc(want, sizeof(*core->pbuf_dma), GFP_KERNEL);
+@@ -842,22 +927,104 @@
+ 		ret = nss_msg_send(core, m, sizeof(*m));
+ 		if (ret)
+ 			break;
+-	}
+-
+-	dev_info(core->dev, "packet descriptors: %u pages of %lu lent: %d\n",
+-		 core->pbuf_pages, PAGE_SIZE, ret);
++		/* QSDK counts the pages in the response, not the request.
++		 * A short or implausible reply cannot confirm the batch.
++		 * Do not change custody or retransmit on an ambiguous ACK.
++		 */
++		if (m->cm.version == NSS_HLOS_MESSAGE_VERSION && !m->cm.error &&
++		    m->cm.response == NSS_CMN_RESPONSE_ACK &&
++		    m->cm.interface == NSS_INTERFACE_N2H &&
++		    m->cm.type == NSS_N2H_ADD_BUF_POOL &&
++		    m->cm.len >= offsetof(struct nss_n2h_buf_pool, addr) - sizeof(m->cm) &&
++		    m->cm.len <= sizeof(*m) - sizeof(m->cm) &&
++		    m->page_size == PAGE_SIZE && m->num_pages <= n)
++			acked += m->num_pages;
++		if (core->mx.selected && acked != core->pbuf_pages) {
++			/* Stop here. Do not compound a partial or corrupt ACK. */
++			ret = -EBADMSG;
++			break;
++		}
++	}
+ out:
++	/* Unanswered DMA pages still have to remain mapped, but are not ACKs. */
++	core->mx.pbuf_acked = acked;
++	nss_pressure_pbuf(core, want, acked, ret);
++
++	if (ret || acked != want)
++		dev_warn(core->dev, "packet pages ACKed %u/%u, mapped %u: %d\n",
++			 acked, want, core->pbuf_pages, ret);
+ 	/* Pages already lent stay lent: they go back when the core halts. */
+ 	kfree(m);
+ 
+ 	return ret;
+ }
+ 
+-/* Payloads the firmware keeps for the Wi-Fi data plane.
+- *
+- * Without NSS_N2H_WIFI_POOL_BUF_CFG the radio receive rings stay empty
+- * whatever the pool size.
+- */
++int nss_mx_get_post_water(struct nss_core *core, u32 *size, u32 *low, u32 *high)
++{
++	struct nss_n2h_payload_info p = {};
++	int ret;
++
++	p.cm.interface = NSS_INTERFACE_N2H;
++	p.cm.type = NSS_N2H_GET_WATER_MARK;
++	ret = nss_msg_send(core, &p, sizeof(p));
++	if (ret)
++		return ret;
++	if (p.cm.version != NSS_HLOS_MESSAGE_VERSION ||
++	    p.cm.response != NSS_CMN_RESPONSE_ACK || p.cm.error ||
++	    p.cm.interface != NSS_INTERFACE_N2H ||
++	    p.cm.type != NSS_N2H_GET_WATER_MARK ||
++	    (p.cm.len != 3 * sizeof(u32) && p.cm.len != sizeof(p) - sizeof(p.cm)))
++		return -EPROTO;
++
++	*size = be32_to_cpu(p.pool_size);
++	*low = be32_to_cpu(p.low_water);
++	*high = be32_to_cpu(p.high_water);
++	return 0;
++}
++
++/* Retail order: read, add the extra pages, set the high watermark and
++ * verify it. A delayed first GET is not a reason to send a batch twice.
++ */
++static void nss_pool_configure(struct nss_core *core)
++{
++	struct nss_mx_profile *p = &core->mx;
++	u32 size = 0, low = 0, high = 0;
++	bool paired = p->selected;
++
++	if (paired) {
++		WRITE_ONCE(core->pool_size, 16384);
++		nss_mx_get_post_water(core, &size, &low, &high);
++		p->pbuf_rc = nss_pbuf_pool_add(core, p->pbuf_want);
++		if (p->pbuf_rc ||
++		    p->pbuf_acked != DIV_ROUND_UP(NSS_MX_PBUF, PAGE_SIZE))
++			nss_mx_fallback(core, 4);
++	}
++	p->set_rc = nss_pool_set(core, core->pool_goal);
++	p->read_rc = nss_mx_get_post_water(core, &size, &low, &high);
++	if (!p->read_rc) {
++		core->low_readback = low;
++		core->pool_readback = high;
++	}
++	if (p->selected) {
++		/* A timeout can still be confirmed by a fresh, exact GET.
++		 * A negative reply or the wrong readback never authorizes
++		 * the 40960 debit. Keep ambiguous loans mapped until halt.
++		 */
++		if ((p->set_rc && p->set_rc != -ETIMEDOUT) || p->read_rc ||
++		    high != core->pool_goal || low != core->pool_floor) {
++			nss_mx_fallback(core, 5);
++		} else {
++			WRITE_ONCE(core->pool_size, core->pool_goal);
++			p->active = true;
++		}
++	}
++	if (p->read_rc)
++		dev_warn(core->dev, "payload pool read failed: %d\n", p->read_rc);
++	dev_info(core->dev, "MX5300 216960 active %u fallback %d host %u set %d pages_acked %u bytes_requested %u\n",
++		 p->active, p->fallback, core->pool_goal, p->set_rc,
++		 p->pbuf_acked, p->pbuf_want);
++}
++
+ int nss_wifi_pool_set(struct nss_core *core, u32 payloads)
+ {
+ 	struct nss_n2h_wifi_pool wp = {};
+@@ -866,7 +1033,7 @@
+ 	wp.cm.type = NSS_N2H_WIFI_POOL_BUF_CFG;
+ 	wp.payloads = cpu_to_be32(payloads);
+ 
+-	return nss_msg_send(core, &wp, sizeof(wp));
++	return nss_mx_exchange(core, &wp, sizeof(wp));
+ }
+ 
+ /* The firmware reports its own load for clock scaling about a thousand times
+@@ -900,8 +1067,8 @@
+ 	m.start_or_end = 1;
+ 	ret = nss_msg_send(core, &m, sizeof(m));
+ 
+-	dev_info(core->dev, "load reports off at %u Hz: %d ack %d\n",
+-		 m.frequency, ret, m.ack);
++	if (ret)
++		dev_warn(core->dev, "load report control failed: %d ack %d\n", ret, m.ack);
+ }
+ 
+ static int nss_core_boot(struct nss_core *core)
+@@ -943,7 +1110,11 @@
+ 	ret = nss_meminfo_init(core);
+ 	if (ret)
+ 		goto free;
+-
++	ret = nss_pool_prepare(core);
++	if (ret)
++		goto free;
++
++	nss_pressure_reset(core);
+ 	ret = nss_rings_start(core);
+ 	if (ret)
+ 		goto free;
+@@ -989,13 +1160,16 @@
+ 	nss_pool_configure(core);
+ 	nss_accel_in_core(core);
+ 	nss_rps_enable(core);
+-	nss_pbuf_pool_add(core, nss_pbuf_bytes);
++	/* An attempted OEM batch, even a short one, is never replayed. */
++	if (!core->mx.pbuf_attempted)
++		core->mx.pbuf_rc = nss_pbuf_pool_add(core, core->mx.pbuf_want);
+ 	nss_core_stats_off(core);
+ 	nss_bridge_start(core);
+ 
+ 	return 0;
+ 
+ free:
++	nss_mx_drop_stage(core);
+ 	nss_mem_free_all(core);
+ clk:
+ 	clk_bulk_disable_unprepare(NSS_CLK_OWN, &core->clks[NSS_CLK_FABRIC]);
+@@ -1164,80 +1338,49 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(nss_log);
+ 
+-static int nss_probe_show(struct seq_file *s, void *unused)
++static void nss_mx_print(struct seq_file *s, struct nss_core *core)
++{
++	int i;
++
++	seq_printf(s, "mx_status room %u oversize %lld short %lld\n",
++		   core->empty_room, atomic64_read(&core->status_oversize),
++		   atomic64_read(&core->status_short));
++	/* Report the boot snapshot and acceptance separately from UCI inputs. */
++	seq_printf(s, "mx_profile revision 216960 target %u active %u fallback %d tx %u main %u additional %u ext_start %u wifi %u radio_ack %u band2 %u detected %u queue_rc %d start_rc %d blocked %u\n",
++		   core->mx.target, core->mx.active, core->mx.fallback, core->mx.tx,
++		   core->mx.main, core->mx.additional, core->mx.ext_start,
++		   core->mx.wifi_ack, core->mx.radio_ack, core->mx.band2, core->mx.detected,
++		   core->mx.queue_rc, core->mx.start_rc, core->mx.blocked);
++	seq_printf(s, "mx_budget high %u low %u read_high %u read_low %u pbuf_bytes %u acked %u pbuf_rc %d prepare_rc %d set_rc %d get_rc %d avail_kib %u min_kib %u\n",
++		   core->pool_goal, core->pool_floor, core->pool_readback, core->low_readback,
++		   core->mx.pbuf_want, core->mx.pbuf_acked, core->mx.pbuf_rc,
++		   core->mx.prepare_rc, core->mx.set_rc, core->mx.read_rc,
++		   core->mx.avail_kib, (u32)(4 * NSS_MX_MIN_PAGES));
++	for (i = 0; i < 2; i++)
++		seq_printf(s, "mx_fc radio %d fc0 %u fc1 %u fc2 %u fc3 %u\n",
++			   i, core->mx.ranges[i][0], core->mx.ranges[i][1],
++			   core->mx.ranges[i][2], core->mx.ranges[i][3]);
++}
++
++static int nss_rx_show(struct seq_file *s, void *unused)
+ {
+ 	struct nss_core *core = s->private;
+ 
+ 	guard(mutex)(&core->lock);
+-	if (!core->running)
+-		return -ENODEV;
+-
+-	return nss_msg_probe(core, s);
+-}
+-DEFINE_SHOW_ATTRIBUTE(nss_probe);
+-
+-/* What the firmware has actually delivered, by the interface number it named
+- * and by the kind of buffer it arrived in. Which interface numbers a running
+- * firmware sends on is not something the host can look up, and the exception
+- * path has to be written against the ones it really uses.
+- */
+-static int nss_rx_show(struct seq_file *s, void *unused)
+-{
+-	struct nss_core *core = s->private;
+-	int i;
+-
+-	guard(mutex)(&core->lock);
+-
+-	for (i = 0; i < ARRAY_SIZE(core->rx_type); i++)
+-		if (core->rx_type[i])
+-			seq_printf(s, "type %d: %llu\n", i, core->rx_type[i]);
+-
+-	for (i = 0; i < NSS_INTERFACE_MAX; i++)
+-		if (core->rx_iface[i])
+-			seq_printf(s, "interface %d: %llu\n", i,
+-				   core->rx_iface[i]);
+-
+-	seq_printf(s, "notify: %llu link-desc seen: %llu returned: %llu tx: %llu done: %llu\n",
+-		   core->notify, atomic64_read(&core->link_desc_seen),
+-		   core->link_desc_returned, core->tx_posted,
+-		   atomic64_read(&core->tx_done));
+-
+-	/* How many buffers the firmware is holding. It takes one per
+-	 * accelerated connection, so a create rule refused for want of a
+-	 * buffer is read here rather than inferred.
+-	 */
++
++	seq_printf(s, "link-desc missing callback: %lld\n",
++		   atomic64_read(&core->link_desc_missing));
++	seq_printf(s, "mx_fail linear %lld head %lld dma %lld slot %lld busy %lld\n",
++		   atomic64_read(&core->mx_linear_fail), atomic64_read(&core->mx_head_fail),
++		   atomic64_read(&core->mx_dma_fail), atomic64_read(&core->mx_slot_fail),
++		   atomic64_read(&core->mx_busy));
++
++	nss_mx_print(s, core);
+ 	seq_printf(s, "buffers in firmware custody: %d  desync: %llu\n",
+ 		   atomic_read(&core->buffers_queued),
+ 		   atomic64_read(&core->rx_desync));
+ 	seq_printf(s, "tx returned twice: %llu\n", core->tx_dup);
+ 
+-	for (i = 0; i < core->ext_seen; i++) {
+-		const struct nss_ext_seen *e = &core->ext[i];
+-		int w;
+-
+-		seq_printf(s, "ext %d: iface %u type %u len %u offs %u:",
+-			   i, e->iface, e->type, e->len, e->offs);
+-		for (w = 0; w < ARRAY_SIZE(e->word); w++)
+-			seq_printf(s, " %08x", e->word[w]);
+-		seq_putc(s, '\n');
+-	}
+-
+-	for (i = 0; i < ARRAY_SIZE(core->seen); i++) {
+-		const struct nss_msg_seen *seen = &core->seen[i];
+-		int w;
+-
+-		if (!seen->count)
+-			continue;
+-
+-		seq_printf(s, "msg %d: %llu first:", i, seen->count);
+-		for (w = 0; w < seen->words; w++)
+-			seq_printf(s, " %08x", seen->word[w]);
+-		seq_puts(s, "\n     last:");
+-		for (w = 0; w < seen->lastwords; w++)
+-			seq_printf(s, " %08x", seen->last[w]);
+-		seq_putc(s, '\n');
+-	}
+-
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(nss_rx);
+@@ -1248,12 +1391,18 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(nss_wifili);
+ 
+-static int nss_msgs_show(struct seq_file *s, void *unused)
+-{
+-	nss_msg_census_print(s);
+-	return 0;
+-}
+-DEFINE_SHOW_ATTRIBUTE(nss_msgs);
++static int nss_pressure_show(struct seq_file *s, void *unused)
++{
++	struct nss_core *core = s->private;
++
++	guard(mutex)(&core->lock);
++	nss_mx_print(s, core);
++	nss_pressure_print(s, core);
++	if (core->running)
++		nss_wifili_pressure_print(s);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(nss_pressure);
+ 
+ static int nss_wifili_rx_show(struct seq_file *s, void *unused)
+ {
+@@ -1263,11 +1412,12 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(nss_wifili_rx);
+ 
+-static int nss_wifili_tx_show(struct seq_file *s, void *unused)
+-{
+-	return nss_wifili_tx(s);
+-}
+-DEFINE_SHOW_ATTRIBUTE(nss_wifili_tx);
++static int nss_wifili_health_show(struct seq_file *s, void *unused)
++{
++	nss_wifili_health_print(s);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(nss_wifili_health);
+ 
+ /* Which switch ports the firmware routes through, as a mask of port indices.
+  *
+@@ -1516,6 +1666,7 @@
+ 	if (ret)
+ 		return ret;
+ 
++	nss_pressure_init(core);
+ 	ret = nss_msg_init(core);
+ 	if (ret)
+ 		return ret;
+@@ -1545,16 +1696,15 @@
+ 	debugfs_create_file("boot", 0600, core->debugfs, core, &nss_boot_fops);
+ 	debugfs_create_file("fault", 0200, core->debugfs, core, &nss_fault_fops);
+ 	debugfs_create_file("log", 0400, core->debugfs, core, &nss_log_fops);
+-	debugfs_create_file("msg_probe", 0400, core->debugfs, core,
+-			    &nss_probe_fops);
+ 	debugfs_create_file("rx", 0400, core->debugfs, core, &nss_rx_fops);
+ 	debugfs_create_file("wifili_start", 0400, core->debugfs, core,
+ 			    &nss_wifili_fops);
+-	debugfs_create_file("msgs", 0400, core->debugfs, core, &nss_msgs_fops);
++	debugfs_create_file("pressure", 0400, core->debugfs, core,
++			    &nss_pressure_fops);
+ 	debugfs_create_file("wifili_rx", 0400, core->debugfs, core,
+ 			    &nss_wifili_rx_fops);
+-	debugfs_create_file("wifili_tx", 0400, core->debugfs, core,
+-			    &nss_wifili_tx_fops);
++	debugfs_create_file("wifili_health", 0400, core->debugfs, core,
++			    &nss_wifili_health_fops);
+ 	debugfs_create_file("fw_ports", 0600, core->debugfs, core,
+ 			    &nss_phys_fops);
+ 	debugfs_create_file("flows", 0400, core->debugfs, core,
+--- a/package/kernel/nss-wifi-drv/src/nss_drv.h
++++ b/package/kernel/nss-wifi-drv/src/nss_drv.h
+@@ -21,6 +21,7 @@
+ #include <linux/workqueue.h>
+ 
+ #include "nss_fw.h"
++#include "nss_pressure.h"
+ 
+ /* Ring geometry. The index page always describes 16 host-to-firmware and 15
+  * firmware-to-host slots whatever the SoC populates, so the arrays are sized
+@@ -71,7 +72,24 @@
+ /* The buffer may be kept rather than handed straight back. */
+ #define NSS_H2N_FLAG_BUFFER_REUSABLE	0x8000
+ 
+-unsigned int nss_pool_ceiling(void);
++/* MX5300 / 216960 internal IPQ8074 pair, using the 12.5 wire ABI. */
++#define NSS_MX_HIGH		67392U
++#define NSS_MX_WIFI		40960U
++#define NSS_MX_PBUF		9000000U
++#define NSS_MX_TX		32768U
++#define NSS_MX_2G_LOW		16384U
++#define NSS_MX_QLIMIT		256U
++
++struct nss_wifili_soc;
++struct nss_mx_profile {
++	struct nss_wifili_soc *staged;
++	bool target, selected, active, blocked, pbuf_attempted;
++	u32 band2, detected, pbuf_want, pbuf_acked, avail_kib;
++	u32 payloads, radio, tx, ext_start, main, additional;
++	u32 ranges[2][4];
++	u32 radio_ack, wifi_ack;
++	int fallback, prepare_rc, set_rc, read_rc, pbuf_rc, queue_rc, start_rc;
++};
+ 
+ /* The firmware chooses its own offset inside a receive buffer, so the buffer
+  * it is given is the head of the allocation and it reports where the payload
+@@ -79,6 +97,12 @@
+  */
+ #define NSS_EMPTY_BUFFER_SIZE	1984
+ #define NSS_EMPTY_BUFFER_ALLOC	(NSS_EMPTY_BUFFER_SIZE + NET_SKB_PAD)
++
++/* 12.5 fills the entire message storage for a WIFILI SoC notification.
++ * Ignore C tail padding. This is the transport size, not cm.len.
++ */
++#define NSS_MX_STATUS_WIRE	offsetofend(struct nss_wifili_msg, msg.rsvd)
++static_assert(NSS_MX_STATUS_WIRE == 2092);
+ 
+ /* Interface numbers the firmware dispatches on. */
+ #define NSS_INTERFACE_N2H	156
+@@ -318,34 +342,6 @@
+ struct nss_clk_cfg {
+ 	const char *name;
+ 	unsigned long rate;
+-};
+-
+-/* One unsolicited message type: how many arrived, and what the first one
+- * said. The body is kept, not just the header, because what a message is
+- * worth reading for is the numbers in it - a request the host must answer
+- * carries them there, and so does a statistics push. The first word is the
+- * interface the message came from.
+- */
+-#define NSS_MSG_SEEN_MAX	64
+-
+-/* A data buffer the firmware handed up that is not an ordinary frame. What
+- * it carries is a metadata area whose shape is not derivable from the header
+- * the host has, so the first few are kept whole and read off the device.
+- */
+-struct nss_ext_seen {
+-	u32 iface;
+-	u32 type;
+-	u32 len;
+-	u32 offs;
+-	u32 word[16];
+-};
+-
+-struct nss_msg_seen {
+-	u64 count;
+-	u32 words;
+-	u32 lastwords;
+-	u32 word[64];
+-	u32 last[256];
+ };
+ 
+ struct nss_soc;
+@@ -400,6 +396,9 @@
+ 	 * whatever it holds above its mark.
+ 	 */
+ 	u32 pool_size;
++	u32 pool_goal, pool_floor;
++	u32 pool_readback, low_readback;
++	struct nss_mx_profile mx;
+ 	void **pbuf_page;
+ 	dma_addr_t *pbuf_dma;
+ 	u32 pbuf_pages;
+@@ -417,6 +416,8 @@
+ 	spinlock_t shadow_lock;
+ 	struct nss_h2n_ring h2n[NSS_H2N_RINGS];
+ 	struct nss_n2h_ring n2h[NSS_N2H_RINGS];
++	atomic64_t mx_linear_fail, mx_head_fail, mx_dma_fail, mx_slot_fail;
++	atomic64_t mx_busy;
+ 	struct nss_irq_ctx irq[NSS_CAUSE_MAX];
+ 	struct net_device *ndev;
+ 	struct net_device *conduit;
+@@ -425,19 +426,14 @@
+ 	struct work_struct edma_reset;
+ 
+ 	struct nss_msg msg;
++	struct nss_pressure pressure;
+ 	struct net_device __rcu *iface[NSS_INTERFACE_MAX];
+-	u64 rx_iface[NSS_INTERFACE_MAX];
+-	struct nss_msg_seen seen[NSS_MSG_SEEN_MAX];
+-	struct nss_ext_seen ext[4];
+-	u8 ext_seen;
+-	u64 rx_type[8];
+-	u64 notify;
+-	u64 tx_posted;
+-	/* Several receive polls at once. */
+-	atomic64_t tx_done;
++	/* Fixed while a donated buffer can still be outstanding. */
++	u32 empty_room;
++	atomic64_t status_oversize;
++	atomic64_t status_short;
+ 	atomic64_t rx_desync;
+-	atomic64_t link_desc_seen;
+-	u64 link_desc_returned;
++	atomic64_t link_desc_missing;
+ 	atomic_t buffers_queued;
+ 	u64 tx_dup;		/* transmitted buffers the firmware returned again */
+ 
+@@ -463,6 +459,13 @@
+ void nss_mem_free(struct nss_core *core, void *cpu);
+ void nss_mem_free_all(struct nss_core *core);
+ int nss_wifi_pool_set(struct nss_core *core, u32 payloads);
++int nss_mx_get_post_water(struct nss_core *core, u32 *size, u32 *low, u32 *high);
++int nss_mx_queue_limit(struct nss_core *core);
++int nss_mx_exchange(struct nss_core *core, void *msg, size_t bytes);
++void nss_mx_lent_fallback(struct nss_core *core);
++bool nss_mx_wifi_ready(struct nss_core *core);
++int nss_mx_stage_tx(struct nss_core *core);
++void nss_mx_drop_stage(struct nss_core *core);
+ void nss_pbuf_pool_free(struct nss_core *core);
+ void nss_core_stop(struct nss_core *core);
+ void nss_core_fault(struct nss_core *core);
+@@ -480,18 +483,12 @@
+ int nss_msg_send_quiet(struct nss_core *core, void *msg, size_t len);
+ int nss_msg_transact(struct nss_core *core, void *msg, size_t len, size_t room);
+ bool nss_msg_complete(struct nss_core *core, const struct n2h_descriptor *desc);
+-int nss_msg_probe(struct nss_core *core, struct seq_file *s);
+-void nss_msg_seen(struct nss_core *core, const struct nss_cmn_msg *ncm,
+-		  u32 len);
+-int nss_wifili_probe(struct nss_core *core, struct seq_file *s);
+ int nss_wifili_start(struct seq_file *s);
+ void nss_wifili_resume(struct nss_core *core);
+ void nss_wifili_halted(struct nss_core *core);
+ bool nss_wifili_reset(struct nss_core *core, bool started);
+-int nss_wifili_tx(struct seq_file *s);
+-void nss_msg_census(const struct nss_cmn_msg *ncm);
+-void nss_msg_census_print(struct seq_file *s);
+ void nss_wifili_stats_print(struct seq_file *s);
++void nss_wifili_health_print(struct seq_file *s);
+ void nss_wifili_vdev_stats_print(struct seq_file *s);
+ void nss_wifili_vdev_notify(struct nss_core *core, const struct nss_cmn_msg *ncm, u32 len);
+ void nss_wifili_notify(struct nss_core *core, const struct nss_cmn_msg *ncm,
+@@ -549,10 +546,10 @@
+ 	u8 dmac[ETH_ALEN];
+ 	u16 vid;		/* tag of the port this direction arrives on */
+ 	u16 vtpid;		/* 0: untagged */
+-};
+-
+-int nss_flow_br_add(struct nf_conn *ct, const struct nss_flow_br_dir *dir,
+-		    u32 priority);
++	u8 priority;		/* this direction, already clamped by nss_br_hook */
++};
++
++int nss_flow_br_add(struct nf_conn *ct, const struct nss_flow_br_dir *dir);
+ void nss_flow_br_del(const struct nf_conn *ct);
+ unsigned long nss_flow_br_used(const struct nf_conn *ct);
+ void nss_bridge_start(struct nss_core *core);
+--- a/package/kernel/nss-wifi-drv/src/nss_flow.c
++++ b/package/kernel/nss-wifi-drv/src/nss_flow.c
+@@ -23,9 +23,11 @@
+  */
+ 
+ #include <linux/cleanup.h>
++#include <linux/delay.h>
+ #include <linux/etherdevice.h>
+ #include <linux/if_arp.h>
+ #include <linux/if_vlan.h>
++#include <linux/moduleparam.h>
+ #include <linux/mutex.h>
+ #include <linux/netdevice.h>
+ #include <linux/rhashtable.h>
+@@ -114,6 +116,7 @@
+ 	bool bridged;
+ 	struct nss_flow_pppoe *pppoe;
+ 	enum flow_offload_tuple_dir pppoe_dir;	/* the side that is PPPoE */
++	u32 br_reply_priority;	/* routed rules have one shared flowtable tag */
+ 	u64 lastused;
+ 	u64 cnt[4];	/* flow rx, flow tx, return rx, return tx */
+ 	struct nf_conn *ct;	/* held for the counters */
+@@ -703,8 +706,51 @@
+ 	}
+ }
+ 
++/* NHSS.QSDK.12.5: IPv4 and IPv6 CR_BUFFER_ALLOC_FAIL_ERROR are both
++ * 4. A transport return, a destroy, or a message's response alone says
++ * nothing about the create error.
++ */
++static bool nss_flow_alloc_refused(int rc, const struct nss_cmn_msg *cm,
++				   bool v6)
++{
++	return rc == -EPROTO && cm->response == NSS_CMN_RESPONSE_EMSG &&
++	       cm->version == NSS_HLOS_MESSAGE_VERSION && cm->error == 4 &&
++	       cm->interface == (v6 ? NSS_INTERFACE_IPV6 : NSS_INTERFACE_IPV4) &&
++	       cm->type == (v6 ? NSS_IPV6_TX_CREATE_RULE_MSG :
++				  NSS_IPV4_TX_CREATE_RULE_MSG);
++}
++
++/* The two typed callers log refusal details with dev_warn_ratelimited.
++ * Suppress only the redundant unbounded generic line for an exact 12.5
++ * allocation NAK. Retain transport errors and all other generic messages.
++ */
++static int nss_flow_send_create(struct nss_core *core, struct nss_cmn_msg *cm,
++				size_t len, bool v6, bool *alloc_refused)
++{
++	bool quiet = core->fw && !strcmp(core->fw->name, "12.5") &&
++		     cm->interface == (v6 ? NSS_INTERFACE_IPV6 : NSS_INTERFACE_IPV4) &&
++		     cm->type == (v6 ? NSS_IPV6_TX_CREATE_RULE_MSG :
++					NSS_IPV4_TX_CREATE_RULE_MSG);
++	int ret;
++
++	ret = quiet ? nss_msg_send_quiet(core, cm, len) :
++		      nss_msg_send(core, cm, len);
++	*alloc_refused = nss_flow_alloc_refused(ret, cm, v6);
++	/* The v4/v6 caller already reports every nonzero firmware code. */
++	if (quiet && ret == -EPROTO && cm->response == NSS_CMN_RESPONSE_EMSG &&
++	    !cm->error)
++		dev_err_ratelimited(core->dev, "interface %u type %u refused: %u\n",
++			cm->interface, cm->type, cm->error);
++	return ret;
++}
++
++static u32 nss_flow_reply_priority(const struct nss_flow_entry *e)
++{
++	return e->bridged ? e->br_reply_priority : e->priority;
++}
++
+ static int nss_flow_send_v4(struct nss_core *core, struct nss_flow_entry *e,
+-			    struct nf_conn *ct, u32 *fw_err)
++			    struct nf_conn *ct, u32 *fw_err, bool *alloc_refused)
+ {
+ 	const struct nf_conntrack_tuple *o, *r;
+ 	struct nss_ipv4_rule_create_msg *c;
+@@ -754,7 +800,7 @@
+ 	c->vlan_secondary_rule.egress_vlan_tag = NSS_FLOW_VLAN_NONE;
+ 
+ 	c->qos_rule.flow_qos_tag = e->priority;
+-	c->qos_rule.return_qos_tag = e->priority;
++	c->qos_rule.return_qos_tag = nss_flow_reply_priority(e);
+ 
+ 	/* Left zero the nexthop fields name interface 0 and the frames go
+ 	 * there, so they repeat the connection rule's interfaces. The public
+@@ -813,8 +859,9 @@
+ 
+ 	m->cm.interface = NSS_INTERFACE_IPV4;
+ 	m->cm.type = NSS_IPV4_TX_CREATE_RULE_MSG;
+-	ret = nss_msg_send(core, m, offsetof(struct nss_ipv4_msg, msg) +
+-				    sizeof(*c));
++	ret = nss_flow_send_create(core, &m->cm,
++				   offsetof(struct nss_ipv4_msg, msg) + sizeof(*c),
++				   false, alloc_refused);
+ 	if (m->cm.error) {
+ 		*fw_err = m->cm.error;
+ 		dev_warn_ratelimited(core->dev,
+@@ -842,7 +889,7 @@
+ }
+ 
+ static int nss_flow_send_v6(struct nss_core *core, struct nss_flow_entry *e,
+-			    struct nf_conn *ct, u32 *fw_err)
++			    struct nf_conn *ct, u32 *fw_err, bool *alloc_refused)
+ {
+ 	const struct nf_conntrack_tuple *o;
+ 	struct nss_ipv6_rule_create_msg *c;
+@@ -881,7 +928,7 @@
+ 	c->vlan_secondary_rule.egress_vlan_tag = NSS_FLOW_VLAN_NONE;
+ 
+ 	c->qos_rule.flow_qos_tag = e->priority;
+-	c->qos_rule.return_qos_tag = e->priority;
++	c->qos_rule.return_qos_tag = nss_flow_reply_priority(e);
+ 
+ 	c->nexthop_rule.flow_nexthop = c->conn_rule.flow_interface_num;
+ 	c->nexthop_rule.return_nexthop = c->conn_rule.return_interface_num;
+@@ -932,8 +979,9 @@
+ 
+ 	m->cm.interface = NSS_INTERFACE_IPV6;
+ 	m->cm.type = NSS_IPV6_TX_CREATE_RULE_MSG;
+-	ret = nss_msg_send(core, m, offsetof(struct nss_ipv6_msg, msg) +
+-				    sizeof(*c));
++	ret = nss_flow_send_create(core, &m->cm,
++				   offsetof(struct nss_ipv6_msg, msg) + sizeof(*c),
++				   true, alloc_refused);
+ 	if (m->cm.error) {
+ 		*fw_err = m->cm.error;
+ 		dev_warn_ratelimited(core->dev,
+@@ -945,6 +993,72 @@
+ 			ret = -EIO;
+ 	}
+ 
++	return ret;
++}
++
++/* Default off. No queued work or held reference beyond the original offer.
++ * Limit the optional second attempt across all connections under the same
++ * flow lock. Never replay a timeout: the first create could have succeeded.
++ */
++static bool nss_retry_alloc4;
++module_param_named(retry_alloc4, nss_retry_alloc4, bool, 0644);
++MODULE_PARM_DESC(retry_alloc4, "retry one explicitly refused 12.5 unicast create, at most once a second");
++
++static struct {
++	u32 route, bridge, retried, recovered;
++	unsigned long last;
++	bool limited;
++} nss_create_alloc;
++
++static bool nss_flow_retry_live(struct nss_core *core, struct nf_conn *ct)
++{
++	return READ_ONCE(nss_retry_alloc4) && READ_ONCE(core->up) &&
++	       READ_ONCE(core->running) && !nf_ct_is_dying(ct) &&
++	       (nf_ct_protonum(ct) == IPPROTO_UDP ||
++		(nf_ct_protonum(ct) == IPPROTO_TCP &&
++		 READ_ONCE(ct->proto.tcp.state) == TCP_CONNTRACK_ESTABLISHED));
++}
++
++static int nss_flow_create(struct nss_core *core, struct nss_flow_entry *e,
++			   struct nf_conn *ct, u32 *fw_err)
++{
++	bool refused = false;
++	int ret;
++
++	lockdep_assert_held(&nss_flow_lock);
++	ret = e->v6 ? nss_flow_send_v6(core, e, ct, fw_err, &refused) :
++		      nss_flow_send_v4(core, e, ct, fw_err, &refused);
++	if (!ret || !refused || !core->fw || strcmp(core->fw->name, "12.5"))
++		return ret;
++
++	nss_pressure_rule(core, e->v6, e->bridged, NSS_P0_REFUSED);
++	if (e->bridged)
++		WRITE_ONCE(nss_create_alloc.bridge, nss_create_alloc.bridge + 1);
++	else
++		WRITE_ONCE(nss_create_alloc.route, nss_create_alloc.route + 1);
++
++	if (!nss_flow_retry_live(core, ct) ||
++	    (nss_create_alloc.limited &&
++	     time_before(jiffies, nss_create_alloc.last + HZ)))
++		return ret;
++
++	/* A single short backoff, followed by a freshly built request. The
++	 * caller handles the final failure exactly as it did without retry.
++	 */
++	usleep_range(1000, 2000);
++	if (!nss_flow_retry_live(core, ct))
++		return ret;
++	nss_create_alloc.last = jiffies;
++	nss_create_alloc.limited = true;
++	WRITE_ONCE(nss_create_alloc.retried, nss_create_alloc.retried + 1);
++	*fw_err = 0;
++	refused = false;
++	ret = e->v6 ? nss_flow_send_v6(core, e, ct, fw_err, &refused) :
++		      nss_flow_send_v4(core, e, ct, fw_err, &refused);
++	nss_pressure_rule(core, e->v6, e->bridged, !ret ? NSS_P0_RETRY_ACK :
++			  refused ? NSS_P0_RETRY_REFUSED : NSS_P0_RETRY_OTHER);
++	if (!ret)
++		WRITE_ONCE(nss_create_alloc.recovered, nss_create_alloc.recovered + 1);
+ 	return ret;
+ }
+ 
+@@ -1148,8 +1262,7 @@
+ 		goto drop;
+ 	}
+ 
+-	ret = e->v6 ? nss_flow_send_v6(core, e, flow->ct, &fw_err) :
+-		      nss_flow_send_v4(core, e, flow->ct, &fw_err);
++	ret = nss_flow_create(core, e, flow->ct, &fw_err);
+ 	if (ret) {
+ 		/* The firmware's code where it gave one, the transport's
+ 		 * otherwise: a create that never reached it has no other.
+@@ -1726,8 +1839,7 @@
+ /* A bridged connection, keyed by its conntrack entry: nothing in it is
+  * translated and the frames keep their addresses.
+  */
+-int nss_flow_br_add(struct nf_conn *ct, const struct nss_flow_br_dir *dir,
+-		    u32 priority)
++int nss_flow_br_add(struct nf_conn *ct, const struct nss_flow_br_dir *dir)
+ {
+ 	struct nss_flow_entry *e;
+ 	u32 fw_err = 0;
+@@ -1746,7 +1858,9 @@
+ 	e->bridged = true;
+ 	e->protocol = nf_ct_protonum(ct);
+ 	e->v6 = nf_ct_l3num(ct) == NFPROTO_IPV6;
+-	e->priority = priority;
++	/* Tags follow the conntrack direction, unlike the pushed VLAN. */
++	e->priority = dir[IP_CT_DIR_ORIGINAL].priority;
++	e->br_reply_priority = dir[IP_CT_DIR_REPLY].priority;
+ 	for (d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
+ 		e->dir[d].ifnum = dir[d].ifnum;
+ 		e->dir[d].mtu = dir[d].mtu;
+@@ -1777,8 +1891,7 @@
+ 		spin_unlock_bh(&ct->lock);
+ 	}
+ 
+-	ret = e->v6 ? nss_flow_send_v6(nss_flow_core, e, ct, &fw_err) :
+-		      nss_flow_send_v4(nss_flow_core, e, ct, &fw_err);
++	ret = nss_flow_create(nss_flow_core, e, ct, &fw_err);
+ 	if (ret) {
+ 		nss_flow_forget(nss_flow_core, e);
+ 		return ret;
+@@ -1830,6 +1943,10 @@
+ 
+ 	seq_printf(s, "bound %u pushed %u last-ifindex %d\n",
+ 		   nss_flow_bound, nss_flow_pushed, nss_flow_last_ifindex);
++	seq_printf(s, "create_alloc route %u bridge %u retried %u recovered %u enabled %u\n",
++		   READ_ONCE(nss_create_alloc.route), READ_ONCE(nss_create_alloc.bridge),
++		   READ_ONCE(nss_create_alloc.retried), READ_ONCE(nss_create_alloc.recovered),
++		   READ_ONCE(nss_retry_alloc4));
+ 	seq_printf(s, "destroy records early %u late %u lost %u\n",
+ 		   nss_flow_destroy_early, nss_flow_destroy_late,
+ 		   nss_flow_destroy_lost);
+@@ -1871,14 +1988,15 @@
+ 	while ((e = rhashtable_walk_next(&iter)) != NULL) {
+ 		if (IS_ERR(e))
+ 			continue;
+-		seq_printf(s, "proto %u %s%s if %d/%d prio %u installed %d age %ums fw flow rx %llu tx %llu return rx %llu tx %llu\n",
++		seq_printf(s, "proto %u %s%s if %d/%d prio %u installed %d age %ums fw flow rx %llu tx %llu return rx %llu tx %llu reply_prio %u\n",
+ 			   e->protocol, e->v6 ? "v6" : "v4",
+ 			   e->bridged ? " bridged" : "",
+ 			   e->dir[FLOW_OFFLOAD_DIR_ORIGINAL].ifnum,
+ 			   e->dir[FLOW_OFFLOAD_DIR_REPLY].ifnum,
+ 			   e->priority, e->installed,
+ 			   jiffies_to_msecs(jiffies - e->lastused),
+-			   e->cnt[0], e->cnt[1], e->cnt[2], e->cnt[3]);
++			   e->cnt[0], e->cnt[1], e->cnt[2], e->cnt[3],
++			   nss_flow_reply_priority(e));
+ 	}
+ 	rhashtable_walk_stop(&iter);
+ 	rhashtable_walk_exit(&iter);
+--- a/package/kernel/nss-wifi-drv/src/nss_fw.h
++++ b/package/kernel/nss-wifi-drv/src/nss_fw.h
+@@ -566,6 +566,17 @@
+ };
+ 
+ #define NSS_WIFILI_TX_DESC_PAGES	32
++#define NSS_WIFILI_TX_DESC_EXTRA_PAGES	64
++#define NSS_WIFILI_TX_DESC_MAX_PAGES	(NSS_WIFILI_TX_DESC_PAGES + \
++					 NSS_WIFILI_TX_DESC_EXTRA_PAGES)
++#define NSS_WIFILI_F_ADDTNL_SEG	0x02
++
++/* QSDK 12.5 nss_wifili_if.h, in the existing 129-word area. */
++struct nss_wifili_tx_desc_addtnl_mem_msg {
++	u32 num_addtnl_addr;
++	u32 addtnl_memory_addr[NSS_WIFILI_TX_DESC_EXTRA_PAGES];
++	u32 addtnl_memory_size[NSS_WIFILI_TX_DESC_EXTRA_PAGES];
++};
+ 
+ struct nss_wifili_tx_desc_init_msg {
+ 	u32 num_tx_desc;
+@@ -602,7 +613,7 @@
+ 	struct nss_wifili_tx_desc_init_msg wtdim;
+ 	u32 target_type;
+ 	struct nss_wifili_rx_init_param wrip;
+-	u32 rsvd[129];
++	struct nss_wifili_tx_desc_addtnl_mem_msg wtdam;
+ 	u32 tx_sw_internode_queue_size;
+ };
+ 
+--- a/package/kernel/nss-wifi-drv/src/nss_meminfo.c
++++ b/package/kernel/nss-wifi-drv/src/nss_meminfo.c
+@@ -272,11 +272,6 @@
+ 	 * zeroed, so the other half reads zero when the core is released.
+ 	 */
+ 	atomic_set(&core->buffers_queued, 0);
+-	memset(core->rx_iface, 0, sizeof(core->rx_iface));
+-	memset(core->rx_type, 0, sizeof(core->rx_type));
+-	memset(core->seen, 0, sizeof(core->seen));
+-	memset(core->ext, 0, sizeof(core->ext));
+-	core->ext_seen = 0;
+ 
+ 	core->if_map->h2n_rings = NSS_H2N_RINGS;
+ 	core->if_map->n2h_rings = NSS_N2H_RINGS;
+--- a/package/kernel/nss-wifi-drv/src/nss_mesh.c
++++ b/package/kernel/nss-wifi-drv/src/nss_mesh.c
+@@ -783,11 +783,11 @@
+ 			  sizeof(struct nss_wifi_mesh_encap_ext_pkt_metadata);
+ 
+ 	ops = smp_load_acquire(&m->ops);
+-	if (!ops || end > NSS_EMPTY_BUFFER_ALLOC || desc->payload_offs < md ||
++	if (!ops || end > core->empty_room || desc->payload_offs < md ||
+ 	    desc->payload_len < ETH_HLEN)
+ 		return false;
+ 
+-	dma_unmap_single(core->dev, desc->buffer, NSS_EMPTY_BUFFER_ALLOC,
++	dma_unmap_single(core->dev, desc->buffer, core->empty_room,
+ 			 DMA_FROM_DEVICE);
+ 	skb_reserve(skb, desc->payload_offs);
+ 	skb_put(skb, desc->payload_len);
+--- a/package/kernel/nss-wifi-drv/src/nss_msg.c
++++ b/package/kernel/nss-wifi-drv/src/nss_msg.c
+@@ -64,49 +64,6 @@
+ 	return true;
+ }
+ 
+-/* What the firmware says when nothing asked it.
+- *
+- * Every unsolicited message is counted by type, and the first of each type
+- * keeps its opening words. Two of them the host owes an answer to and the
+- * shape of the answer is not derivable from the header: the peer memory
+- * request names how much memory per station the running firmware wants for
+- * its own peer record, which differs between firmware lines and is a
+- * structure the host writes into blind.
+- */
+-void nss_msg_seen(struct nss_core *core, const struct nss_cmn_msg *ncm,
+-		  u32 len)
+-{
+-	struct nss_msg_seen *seen;
+-	u32 words, i;
+-
+-	if (ncm->type >= ARRAY_SIZE(core->seen))
+-		return;
+-
+-	seen = &core->seen[ncm->type];
+-	words = min_t(u32, len / sizeof(u32), ARRAY_SIZE(seen->last));
+-
+-	/* The first and the latest, because a counter that is pushed
+-	 * repeatedly says nothing in its first push: what is being asked of a
+-	 * statistics message is whether a number moved.
+-	 */
+-	for (i = 0; i < words; i++)
+-		seen->last[i] = ((const u32 *)ncm)[i];
+-
+-	seen->lastwords = words;
+-
+-	if (seen->count++)
+-		return;
+-
+-	words = min_t(u32, words, ARRAY_SIZE(seen->word));
+-	for (i = 0; i < words; i++)
+-		seen->word[i] = ((const u32 *)ncm)[i];
+-	seen->words = words;
+-}
+-
+-static bool nss_msg_trace;
+-module_param_named(msg_trace, nss_msg_trace, bool, 0644);
+-MODULE_PARM_DESC(msg_trace, "dump every control message sent to the firmware");
+-
+ /* Send a message and wait for the firmware's answer in place.
+  *
+  * One at a time: bring-up is a sequence of questions, and a second buffer
+@@ -151,13 +108,6 @@
+ 	ncm->version = NSS_HLOS_MESSAGE_VERSION;
+ 	ncm->len = len - sizeof(*ncm);
+ 	memcpy(core->msg.buf, msg, len);
+-
+-	/* What went out, in the form another host driver of this firmware can
+-	 * be compared against byte for byte. Off unless asked for.
+-	 */
+-	if (nss_msg_trace)
+-		print_hex_dump(KERN_INFO, "nssmsg: ", DUMP_PREFIX_OFFSET, 32, 4,
+-			       msg, min_t(size_t, len, 512), false);
+ 
+ 	/* Before the descriptor is published, not after: the firmware drains
+ 	 * this ring by its index and needs no doorbell to find one, so an
+@@ -206,12 +156,12 @@
+ 		break;
+ 	case NSS_CMN_RESPONSE_EMSG:
+ 		if (!quiet)
+-			dev_err(core->dev, "interface %u type %u refused: %u\n",
++			dev_err_ratelimited(core->dev, "interface %u type %u refused: %u\n",
+ 				ncm->interface, ncm->type, ncm->error);
+ 		ret = -EPROTO;
+ 		break;
+ 	default:
+-		dev_err(core->dev, "interface %u type %u rejected: %u\n",
++		dev_err_ratelimited(core->dev, "interface %u type %u rejected: %u\n",
+ 			ncm->interface, ncm->type, ncm->response);
+ 		ret = -EPROTO;
+ 		break;
+@@ -237,129 +187,3 @@
+ {
+ 	return nss_msg_xact(core, msg, len, len, true);
+ }
+-
+-/* Whether the firmware has a node of this kind to give, and what it calls it.
+- * A type it does not implement is refused at allocation, which is the cheapest
+- * way to find out before a design leans on one.
+- */
+-static void nss_alloc_probe(struct nss_core *core, struct seq_file *s,
+-			    enum nss_dynamic_interface_type type,
+-			    const char *what)
+-{
+-	struct nss_dynamic_interface_msg m;
+-	int if_num, ret;
+-
+-	memset(&m, 0, sizeof(m));
+-	m.cm.interface = NSS_INTERFACE_DYNAMIC;
+-	m.cm.type = NSS_DYNAMIC_INTERFACE_ALLOC_NODE;
+-	m.msg.alloc_node.type = type;
+-	ret = nss_msg_send(core, &m, sizeof(m));
+-	if_num = m.msg.alloc_node.if_num;
+-	seq_printf(s, "%-14s rc %d response %u error %u if_num %d\n",
+-		   what, ret, m.cm.response, m.cm.error, if_num);
+-	if (ret)
+-		return;
+-
+-	memset(&m, 0, sizeof(m));
+-	m.cm.interface = NSS_INTERFACE_DYNAMIC;
+-	m.cm.type = NSS_DYNAMIC_INTERFACE_DEALLOC_NODE;
+-	m.msg.dealloc_node.type = type;
+-	m.msg.dealloc_node.if_num = if_num;
+-	nss_msg_send(core, &m, sizeof(m));
+-}
+-
+-/* Ask the firmware three questions whose answers can only come from it.
+- *
+- * A message layer with no consumer cannot be shown to work by reading it, and
+- * the first real consumer is a whole milestone away. These three are the
+- * smallest thing that distinguishes a working round trip from a plausible
+- * one: a rejection the firmware can only produce by parsing the header, an
+- * allocation whose answer is a number the host did not choose, and the
+- * release that puts it back.
+- */
+-int nss_msg_probe(struct nss_core *core, struct seq_file *s)
+-{
+-	struct nss_dynamic_interface_msg m;
+-	int if_num, ret;
+-
+-	memset(&m, 0, sizeof(m));
+-	m.cm.interface = NSS_INTERFACE_DYNAMIC;
+-	m.cm.type = NSS_DYNAMIC_INTERFACE_MAX;
+-	ret = nss_msg_send(core, &m, sizeof(m));
+-	seq_printf(s, "unknown type:  rc %d response %u error %u\n",
+-		   ret, m.cm.response, m.cm.error);
+-
+-	memset(&m, 0, sizeof(m));
+-	m.cm.interface = NSS_INTERFACE_DYNAMIC;
+-	m.cm.type = NSS_DYNAMIC_INTERFACE_ALLOC_NODE;
+-	m.msg.alloc_node.type = NSS_DYNAMIC_INTERFACE_TYPE_VLAN;
+-	ret = nss_msg_send(core, &m, sizeof(m));
+-	if_num = m.msg.alloc_node.if_num;
+-	seq_printf(s, "alloc vlan:    rc %d response %u if_num %d\n",
+-		   ret, m.cm.response, if_num);
+-	if (ret)
+-		return 0;
+-
+-	memset(&m, 0, sizeof(m));
+-	m.cm.interface = NSS_INTERFACE_DYNAMIC;
+-	m.cm.type = NSS_DYNAMIC_INTERFACE_DEALLOC_NODE;
+-	m.msg.dealloc_node.type = NSS_DYNAMIC_INTERFACE_TYPE_VLAN;
+-	m.msg.dealloc_node.if_num = if_num;
+-	ret = nss_msg_send(core, &m, sizeof(m));
+-	seq_printf(s, "dealloc %d:    rc %d response %u error %u\n",
+-		   if_num, ret, m.cm.response, m.cm.error);
+-
+-	nss_alloc_probe(core, s, NSS_DYNAMIC_INTERFACE_TYPE_GENERIC_REDIR_N2H,
+-			"redir n2h");
+-	nss_alloc_probe(core, s, NSS_DYNAMIC_INTERFACE_TYPE_GENERIC_REDIR_H2N,
+-			"redir h2n");
+-
+-	return nss_wifili_probe(core, s);
+-}
+-
+-/* What the firmware sends unasked, by interface and type.
+- *
+- * A message the host does not recognise is indistinguishable from one that was
+- * never sent, and the two want opposite fixes. This counts every notification
+- * by where it came from, so the difference is a readout rather than a guess.
+- */
+-#define NSS_MSG_CENSUS_MAX	24
+-
+-static struct {
+-	u32 interface;
+-	u32 type;
+-	u32 count;
+-} nss_msg_census_tbl[NSS_MSG_CENSUS_MAX];
+-static DEFINE_SPINLOCK(nss_msg_census_lock);
+-
+-void nss_msg_census(const struct nss_cmn_msg *ncm)
+-{
+-	int i;
+-
+-	guard(spinlock_bh)(&nss_msg_census_lock);
+-
+-	for (i = 0; i < NSS_MSG_CENSUS_MAX; i++) {
+-		if (nss_msg_census_tbl[i].count &&
+-		    (nss_msg_census_tbl[i].interface != ncm->interface ||
+-		     nss_msg_census_tbl[i].type != ncm->type))
+-			continue;
+-		nss_msg_census_tbl[i].interface = ncm->interface;
+-		nss_msg_census_tbl[i].type = ncm->type;
+-		nss_msg_census_tbl[i].count++;
+-		return;
+-	}
+-}
+-
+-void nss_msg_census_print(struct seq_file *s)
+-{
+-	int i;
+-
+-	guard(spinlock_bh)(&nss_msg_census_lock);
+-
+-	for (i = 0; i < NSS_MSG_CENSUS_MAX; i++)
+-		if (nss_msg_census_tbl[i].count)
+-			seq_printf(s, "interface %u type %u n %u\n",
+-				   nss_msg_census_tbl[i].interface,
+-				   nss_msg_census_tbl[i].type,
+-				   nss_msg_census_tbl[i].count);
+-}
+--- /dev/null
++++ b/package/kernel/nss-wifi-drv/src/nss_pressure.c
+@@ -0,0 +1,240 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Observe reports already delivered by the core. No new NSS commands. */
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/string.h>
++#include "nss_drv.h"
++
++/* NHSS.QSDK.12.5 commit 53a0dc122ec7, exports/nss_n2h.h, ipq807x_64.
++ * Counters are per notification. Free/total counts are gauges. Decode at
++ * receipt, before a different interface can overwrite the type-0 cache.
++ */
++struct nss_pressure_pbuf_wire {
++	u32 total, available, fail_with, fail_without;
++};
++
++struct nss_pressure_n2h_wire {
++	struct nss_cmn_node_stats node;
++	u32 queue_dropped, total_ticks, worst_case_ticks, iterations;
++	struct nss_pressure_pbuf_wire ocm, ddr;
++	u32 payload_alloc_fails, payload_free_count;
++	u32 io[8];
++	u32 tot_payloads, invalid_interface, enqueue_retries;
++};
++
++static_assert(sizeof(struct nss_pressure_n2h_wire) == 132);
++static_assert(offsetof(struct nss_pressure_n2h_wire, ocm) == 48);
++static_assert(offsetof(struct nss_pressure_n2h_wire, ddr) == 64);
++static_assert(offsetof(struct nss_pressure_n2h_wire, payload_alloc_fails) == 80);
++static_assert(offsetof(struct nss_pressure_n2h_wire, tot_payloads) == 120);
++
++static u64 nss_pressure_now(void)
++{
++	return ktime_get_boottime_ns() / NSEC_PER_MSEC;
++}
++
++void nss_pressure_init(struct nss_core *core)
++{
++	spin_lock_init(&core->pressure.lock);
++}
++
++void nss_pressure_reset(struct nss_core *core)
++{
++	struct nss_pressure *p = &core->pressure;
++
++	/* Called before the rings are enabled on each boot. Keep the lock. */
++	spin_lock_bh(&p->lock);
++	memset(&p->data, 0, sizeof(p->data));
++	p->epoch++;
++	WRITE_ONCE(p->supported, core->fw && !strcmp(core->fw->name, "12.5"));
++	spin_unlock_bh(&p->lock);
++}
++
++void nss_pressure_n2h(struct nss_core *core, const struct nss_cmn_msg *cm, u32 len)
++{
++	struct nss_pressure *p = &core->pressure;
++	struct nss_pressure_data *d = &p->data;
++	const struct nss_pressure_n2h_wire *w;
++	bool mx_notify;
++	u64 now;
++	int i;
++
++	if (len < sizeof(*cm) || NSS_INTERFACE_NUM_GET(cm->interface) != NSS_INTERFACE_N2H ||
++	    cm->type != 0 || !READ_ONCE(p->supported))
++		return;
++
++	spin_lock_bh(&p->lock);
++	d->seen++;
++	d->last_valid = false;
++	d->version = cm->version;
++	d->response = cm->response;
++	d->body_len = cm->len;
++	d->wire_len = len;
++	/* On MX5300 core 0 the 12.5 periodic 156/0 message declares 132
++	 * bytes in a 432-byte slot. As on Linksys 216960 the NOTIFY
++	 * constructor writes only header bytes 0..15. Do not consume the
++	 * reply error word from a reused buffer on that exact path.
++	 */
++	mx_notify = core->mx.target && cm->interface == NSS_INTERFACE_N2H &&
++		    len == 432;
++	if (cm->version != NSS_HLOS_MESSAGE_VERSION ||
++	    cm->response != NSS_CMN_RESPONSE_NOTIFY ||
++	    cm->len != sizeof(*w) || len < sizeof(*cm) + sizeof(*w) ||
++	    (!mx_notify && cm->error)) {
++		d->bad++;
++		d->bad_shape++;
++		goto out;
++	}
++	w = (const void *)(cm + 1);
++	if (w->ocm.available > w->ocm.total || w->ddr.available > w->ddr.total ||
++	    !w->tot_payloads || w->payload_free_count > w->tot_payloads) {
++		d->bad++;
++		d->bad_values++;
++		goto out;
++	}
++
++	now = nss_pressure_now();
++	if (d->valid && now >= d->last_ms && now - d->last_ms > d->max_gap_ms)
++		d->max_gap_ms = now - d->last_ms;
++	d->last_ms = now;
++	d->queue_drop += w->queue_dropped;
++	d->queue_retry += w->enqueue_retries;
++	for (i = 0; i < ARRAY_SIZE(w->node.rx_dropped); i++)
++		d->rx_drop += w->node.rx_dropped[i];
++	d->payload_total = w->tot_payloads;
++	d->payload_free = w->payload_free_count;
++	if (!d->valid || d->payload_free < d->payload_min)
++		d->payload_min = d->payload_free;
++	d->payload_fail += w->payload_alloc_fails;
++	d->last_valid = true;
++	d->valid++;
++out:
++	spin_unlock_bh(&p->lock);
++}
++
++void nss_pressure_refill(struct nss_core *core, bool sos, unsigned int filled,
++			 enum nss_refill_exit why)
++{
++	struct nss_pressure *p = &core->pressure;
++	struct nss_pressure_data *d = &p->data;
++
++	/* Ordinary completions that hit the ceiling/ring cost no extra lock.
++	 * Count all allocation errors, and additionally classify SOS polls.
++	 */
++	if (!sos && why < NSS_REFILL_SKB)
++		return;
++	spin_lock_bh(&p->lock);
++	if (sos) {
++		d->sos++;
++		d->sos_empty += !filled;
++		d->sos_added += filled;
++	}
++	d->exits[why]++;
++	spin_unlock_bh(&p->lock);
++}
++
++void nss_pressure_pbuf(struct nss_core *core, u32 wanted, u32 acked, int rc)
++{
++	struct nss_pressure *p = &core->pressure;
++
++	spin_lock_bh(&p->lock);
++	p->data.pbuf_attempted = true;
++	p->data.pbuf_requested = wanted;
++	p->data.pbuf_allocated = core->pbuf_pages;
++	p->data.pbuf_acked = acked;
++	p->data.pbuf_rc = rc;
++	spin_unlock_bh(&p->lock);
++}
++
++/* Initial rule refusals, not printk lines or rejected flowtable offers.
++ * Record the last received N2H reading and age. No availability is inferred
++ * between that reading and the refusal. A retry never counts as a new flow.
++ */
++void nss_pressure_rule(struct nss_core *core, bool v6, bool bridge,
++		       enum nss_pressure_outcome event)
++{
++	struct nss_pressure *p = &core->pressure;
++	struct nss_pressure_data *d = &p->data;
++	struct nss_pressure_rule *r = &d->rule[v6][bridge];
++
++	spin_lock_bh(&p->lock);
++	switch (event) {
++	case NSS_P0_REFUSED:
++		r->initial++;
++		r->last_ms = nss_pressure_now();
++		r->sample = 0;
++		if (!d->last_valid || r->last_ms < d->last_ms) {
++			r->no_snapshot++;
++			break;
++		}
++		r->sample = d->valid;
++		r->age_ms = r->last_ms - d->last_ms;
++		r->fail = d->payload_fail;
++		r->free = d->payload_free;
++		r->total = d->payload_total;
++		break;
++	case NSS_P0_RETRY_ACK:
++		r->recovered++;
++		break;
++	case NSS_P0_RETRY_REFUSED:
++		r->again++;
++		break;
++	case NSS_P0_RETRY_OTHER:
++		r->other++;
++		break;
++	}
++	spin_unlock_bh(&p->lock);
++}
++
++static void nss_pressure_print_rule(struct seq_file *s, bool v6, bool bridge,
++				    const struct nss_pressure_rule *r)
++{
++	seq_printf(s, "p0_rule ip %u bridge %u initial %llu recovered %llu again %llu other %llu"
++		   " missing %llu ms %llu sample %llu\n",
++		   v6 ? 6 : 4, bridge, r->initial, r->recovered, r->again, r->other,
++		   r->no_snapshot, r->last_ms, r->sample);
++	if (r->sample)
++		seq_printf(s, "p0_at_rule ip %u bridge %u sample %llu age_ms %llu free %u total %u fail %llu\n",
++			   v6 ? 6 : 4, bridge, r->sample, r->age_ms, r->free, r->total, r->fail);
++}
++
++void nss_pressure_print(struct seq_file *s, struct nss_core *core)
++{
++	struct nss_pressure *p = &core->pressure;
++	struct nss_pressure_data d;
++	bool supported;
++	u32 epoch;
++	u64 now;
++	int i, j;
++
++	spin_lock_bh(&p->lock);
++	d = p->data;
++	epoch = p->epoch;
++	supported = p->supported;
++	now = nss_pressure_now();
++	spin_unlock_bh(&p->lock);
++
++	seq_printf(s, "p0_core format 1 epoch %u running %u supported %u ms %llu\n",
++		   epoch, READ_ONCE(core->running), supported, now);
++	seq_printf(s, "p0_refill sos %llu empty %llu added %llu ceiling %llu ring %llu skb %llu dma %llu slot %llu budget %llu\n",
++		   d.sos, d.sos_empty, d.sos_added, d.exits[NSS_REFILL_CEILING],
++		   d.exits[NSS_REFILL_RING], d.exits[NSS_REFILL_SKB],
++		   d.exits[NSS_REFILL_DMA], d.exits[NSS_REFILL_SLOT], d.exits[NSS_REFILL_BUDGET]);
++	if (d.pbuf_attempted)
++		seq_printf(s, "p0_boot pages %u allocated %u acked %u rc %d\n",
++			   d.pbuf_requested, d.pbuf_allocated, d.pbuf_acked, d.pbuf_rc);
++	if (!supported)
++		return;
++	seq_printf(s, "p0_n2h seen %llu valid %llu bad %llu shape %llu values %llu version %u response %u body %u wire %u last_valid %u\n",
++		   d.seen, d.valid, d.bad, d.bad_shape, d.bad_values, d.version, d.response,
++		   d.body_len, d.wire_len, d.last_valid);
++	for (i = 0; i < 2; i++)
++		for (j = 0; j < 2; j++)
++			nss_pressure_print_rule(s, i, j, &d.rule[i][j]);
++	if (!d.last_valid)
++		return;
++	/* Last VALID gauge, always accompanied by its time and sample count. */
++	seq_printf(s, "p0_payload ms %llu gap_max %llu total %u free %u min %u fail %llu queue_drop %llu retries %llu rx_drop %llu\n",
++		   d.last_ms, d.max_gap_ms, d.payload_total, d.payload_free,
++		   d.payload_min, d.payload_fail, d.queue_drop, d.queue_retry, d.rx_drop);
++}
+--- /dev/null
++++ b/package/kernel/nss-wifi-drv/src/nss_pressure.h
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef NSS_PRESSURE_H
++#define NSS_PRESSURE_H
++
++/* Software telemetry only. Nothing in this header is shared with the NSS. */
++#include <linux/spinlock.h>
++#include <linux/types.h>
++
++struct nss_core;
++struct nss_cmn_msg;
++struct seq_file;
++
++enum nss_refill_exit {
++	NSS_REFILL_BUDGET,
++	NSS_REFILL_CEILING,
++	NSS_REFILL_RING,
++	NSS_REFILL_SKB,
++	NSS_REFILL_DMA,
++	NSS_REFILL_SLOT,
++	NSS_REFILL_REASONS,
++};
++
++enum nss_pressure_outcome {
++	NSS_P0_REFUSED,
++	NSS_P0_RETRY_ACK,
++	NSS_P0_RETRY_REFUSED,
++	NSS_P0_RETRY_OTHER,
++};
++
++struct nss_pressure_rule {
++	u64 initial, recovered, again, other, no_snapshot;
++	u64 last_ms, sample, age_ms, fail;
++	u32 total, free;
++};
++
++struct nss_pressure_data {
++	struct nss_pressure_rule rule[2][2];
++	u64 seen, valid, bad, bad_shape, bad_values, last_ms, max_gap_ms;
++	u32 version, response, body_len, wire_len;
++	u64 queue_drop, queue_retry, rx_drop, payload_fail;
++	u32 payload_total, payload_free, payload_min;
++	u64 sos, sos_empty, sos_added, exits[NSS_REFILL_REASONS];
++	bool last_valid, pbuf_attempted;
++	u32 pbuf_requested, pbuf_allocated, pbuf_acked;
++	int pbuf_rc;
++};
++
++struct nss_pressure {
++	spinlock_t lock;
++	bool supported;
++	u32 epoch;
++	struct nss_pressure_data data;
++};
++
++void nss_pressure_init(struct nss_core *core);
++void nss_pressure_reset(struct nss_core *core);
++void nss_pressure_n2h(struct nss_core *core, const struct nss_cmn_msg *cm, u32 len);
++void nss_pressure_refill(struct nss_core *core, bool sos, unsigned int filled,
++			 enum nss_refill_exit why);
++void nss_pressure_pbuf(struct nss_core *core, u32 wanted, u32 acked, int rc);
++void nss_pressure_rule(struct nss_core *core, bool v6, bool bridge,
++		       enum nss_pressure_outcome event);
++void nss_pressure_print(struct seq_file *s, struct nss_core *core);
++void nss_wifili_pressure_print(struct seq_file *s);
++#endif
+--- a/package/kernel/nss-wifi-drv/src/nss_redir.c
++++ b/package/kernel/nss-wifi-drv/src/nss_redir.c
+@@ -408,7 +408,7 @@
+ 		dma_unmap_single(core->dev, NSS_SKB_CB(skb)->dma, size,
+ 				 DMA_BIDIRECTIONAL);
+ 	} else {
+-		size = NSS_EMPTY_BUFFER_ALLOC;
++		size = core->empty_room;
+ 		dma_unmap_single(core->dev, desc->buffer, size, DMA_FROM_DEVICE);
+ 	}
+ 
+--- a/package/kernel/nss-wifi-drv/src/nss_ring.c
++++ b/package/kernel/nss-wifi-drv/src/nss_ring.c
+@@ -14,6 +14,7 @@
+ 
+ #include <linux/cleanup.h>
+ #include <linux/interrupt.h>
++#include <linux/of.h>
+ #include <linux/of_irq.h>
+ #include <linux/etherdevice.h>
+ #include <net/dsa.h>
+@@ -80,31 +81,50 @@
+ 	synchronize_rcu();
+ }
+ 
+-/* Keep the first few buffers the firmware hands up that are neither an
+- * ordinary frame nor a message. One of them is how a receive descriptor the
+- * host must give back arrives, and its shape on the running firmware is not
+- * derivable from anything the host has.
+- */
+-static void nss_ext_take(struct nss_core *core, const struct n2h_descriptor *desc,
+-			 struct sk_buff *skb)
+-{
+-	struct nss_ext_seen *e;
+-	u32 i;
+-
+-	if (core->ext_seen >= ARRAY_SIZE(core->ext))
++/* IPQ8074 firmware 12.5 single-packet metadata, confirmed against
++ * the two directions independently. 0x10 on H2N is not an N2H flag.
++ */
++#define NSS_MX_N2H_L4_VALID	0x0002
++#define NSS_MX_N2H_FIRST	0x0004
++#define NSS_MX_N2H_LAST		0x0008
++#define NSS_MX_H2N_NO_GEN	0x0010
++#define NSS_MX_MAX_PRIO		15U
++
++static_assert(offsetof(struct n2h_descriptor, pri) == 0x12);
++static_assert(offsetof(struct n2h_descriptor, bit_flags) == 0x0e);
++static_assert(offsetof(struct h2n_descriptor, qos_tag) == 8);
++static_assert(NSS_H2N_RINGS - NSS_H2N_RING_DATA == 8);
++static_assert(NSS_N2H_RINGS == 5);
++
++static inline bool nss_mx_path(struct nss_core *core)
++{
++	return READ_ONCE(core->mx.target) && READ_ONCE(core->mx.active);
++}
++
++/* Apply validated Ethernet metadata only after the raw WLAN consumer.
++ * Preserve the actual 8-bit priority. Bridge rule construction has its
++ * own limit. Never derive it from the IP header or overwrite a raw skb.
++ */
++static void nss_mx_receive(struct nss_core *core, struct net_device *dev,
++			   struct sk_buff *skb, const struct n2h_descriptor *desc,
++			   unsigned int qid)
++{
++	const u16 single = NSS_MX_N2H_FIRST | NSS_MX_N2H_LAST;
++
++	if (!qid || qid >= NSS_N2H_RINGS)
+ 		return;
+-
+-	if (desc->buffer_type == NSS_N2H_BUFFER_STATUS ||
+-	    (u32)desc->payload_offs + desc->payload_len > NSS_EMPTY_BUFFER_ALLOC)
++	if (!nss_mx_path(core) || desc->service_code ||
++	    (desc->bit_flags & single) != single)
+ 		return;
+ 
+-	e = &core->ext[core->ext_seen++];
+-	e->iface = desc->interface_num;
+-	e->type = desc->buffer_type;
+-	e->len = desc->payload_len;
+-	e->offs = desc->payload_offs;
+-	for (i = 0; i < ARRAY_SIZE(e->word) && i * sizeof(u32) < e->len; i++)
+-		e->word[i] = ((const u32 *)(skb->head + desc->payload_offs))[i];
++	skb->priority = desc->pri;
++	if (qid - 1 < READ_ONCE(dev->real_num_rx_queues))
++		skb_record_rx_queue(skb, qid - 1);
++
++	skb->ip_summed = CHECKSUM_NONE;
++	if ((desc->bit_flags & NSS_MX_N2H_L4_VALID) &&
++	    (READ_ONCE(dev->features) & NETIF_F_RXCSUM))
++		skb->ip_summed = CHECKSUM_UNNECESSARY;
+ }
+ 
+ /* Hand up a frame the firmware exceptioned.
+@@ -116,7 +136,7 @@
+  */
+ static bool nss_data_recv(struct nss_core *core, struct napi_struct *napi,
+ 			  const struct n2h_descriptor *desc,
+-			  struct sk_buff *skb)
++			  struct sk_buff *skb, unsigned int qid)
+ {
+ 	u32 end = (u32)desc->payload_offs + desc->payload_len;
+ 	struct net_device *dev;
+@@ -126,7 +146,7 @@
+ 		return false;
+ 
+ 	dev = rcu_dereference_bh(core->iface[desc->interface_num]);
+-	if (!dev || end > NSS_EMPTY_BUFFER_ALLOC || desc->payload_len < ETH_HLEN)
++	if (!dev || end > core->empty_room || desc->payload_len < ETH_HLEN)
+ 		return false;
+ 
+ 	/* The unmap uses the descriptor's own address, never one cached in the
+@@ -134,13 +154,14 @@
+ 	 * invalidating a wild range from softirq.
+ 	 */
+ 	dma_unmap_single(core->dev, desc->buffer,
+-			 NSS_EMPTY_BUFFER_ALLOC, DMA_FROM_DEVICE);
++			 core->empty_room, DMA_FROM_DEVICE);
+ 
+ 	skb_reserve(skb, desc->payload_offs);
+ 	skb_put(skb, desc->payload_len);
+ 	if (nss_wifili_rx_80211(desc->interface_num, dev, skb, napi))
+ 		return true;
+ 
++	nss_mx_receive(core, dev, skb, desc, qid);
+ 	skb->protocol = eth_type_trans(skb, dev);
+ 	if (skb->pkt_type == PACKET_MULTICAST)
+ 		nss_wifili_me_snoop(desc->interface_num, skb);
+@@ -167,15 +188,20 @@
+ 	u32 end = (u32)desc->payload_offs + desc->payload_len;
+ 	const struct nss_cmn_msg *ncm;
+ 
+-	if (desc->buffer_type != NSS_N2H_BUFFER_STATUS ||
+-	    end > NSS_EMPTY_BUFFER_ALLOC || desc->payload_len < sizeof(*ncm))
++	if (desc->buffer_type != NSS_N2H_BUFFER_STATUS)
+ 		return;
+ 
+-	core->notify++;
++	if (end > core->empty_room) {
++		atomic64_inc(&core->status_oversize);
++		return;
++	}
++	if (desc->payload_len < sizeof(*ncm)) {
++		atomic64_inc(&core->status_short);
++		return;
++	}
+ 
+ 	ncm = (const void *)(skb->head + desc->payload_offs);
+-	nss_msg_seen(core, ncm, desc->payload_len);
+-	nss_msg_census(ncm);
++	nss_pressure_n2h(core, ncm, desc->payload_len);
+ 	nss_flow_notify(ncm, desc->payload_len);
+ 
+ 	if (nss_wifili_is_soc(ncm->interface))
+@@ -230,21 +256,39 @@
+ 	enum dma_data_direction dir = bidir ? DMA_BIDIRECTIONAL : DMA_TO_DEVICE;
+ 	struct h2n_descriptor *desc;
+ 	dma_addr_t dma;
+-	u32 next, shift;
++	u32 next, shift, tag = 0;
++	bool paired;
+ 	int slot, qid;
+ 
+ 	if (!core->running)
+ 		return -ENODEV;
+ 
+-	/* The firmware serves every data ring alike. One per flow keeps a
+-	 * flow in order and spreads flows over the rings' locks.
++	/* Only the normal VDEV (and its synthetic probe) has no flags
++	 * and a bound netdev. Mesh links have no core->iface binding.
++	 * Reject class IDs here: the retail stack carries plain priorities
++	 * on these rings, Linux can also put a full TC handle in this field.
++	 *
++	 * The retail OSIF selector can supply a CPU lane. mac80211 stores
++	 * the AC instead. Use a CPU snapshot solely as a locked-ring index.
++	 * Never write skb->queue_mapping or access per-CPU data through it.
+ 	 */
+-	qid = NSS_H2N_RING_DATA +
+-	      skb_get_hash(skb) % (NSS_H2N_RINGS - NSS_H2N_RING_DATA);
++	paired = !flags && if_num < NSS_INTERFACE_MAX &&
++		 rcu_access_pointer(core->iface[if_num]) && nss_mx_path(core) &&
++		 !nss_tx_reusable && !skb_is_gso(skb) &&
++		 skb->priority <= NSS_MX_MAX_PRIO;
++	if (paired) {
++		tag = skb->priority;
++		qid = NSS_H2N_RING_DATA + ((raw_smp_processor_id() & 3) << 1) + !!tag;
++	} else {
++		qid = NSS_H2N_RING_DATA +
++		      skb_get_hash(skb) % (NSS_H2N_RINGS - NSS_H2N_RING_DATA);
++	}
+ 	ring = &core->h2n[qid];
+ 
+-	if (skb_is_nonlinear(skb) && skb_linearize(skb))
++	if (skb_is_nonlinear(skb) && skb_linearize(skb)) {
++		atomic64_inc(&core->mx_linear_fail);
+ 		return -ENOMEM;
++	}
+ 
+ 	/* The firmware checks that a frame begins on a word boundary within
+ 	 * the buffer it is given, and drops one that does not before it
+@@ -257,8 +301,10 @@
+ 	 */
+ 	shift = (skb->data - skb->head) & 3;
+ 	if (shift) {
+-		if (skb_headroom(skb) < shift || skb_cow_head(skb, 0))
++		if (skb_headroom(skb) < shift || skb_cow_head(skb, 0)) {
++			atomic64_inc(&core->mx_head_fail);
+ 			return -ENOBUFS;
++		}
+ 
+ 		memmove(skb->data - shift, skb->data, skb->len);
+ 		skb->data -= shift;
+@@ -267,12 +313,15 @@
+ 
+ 	dma = dma_map_single(core->dev, skb->head,
+ 			     skb_end_pointer(skb) - skb->head, dir);
+-	if (dma_mapping_error(core->dev, dma))
++	if (dma_mapping_error(core->dev, dma)) {
++		atomic64_inc(&core->mx_dma_fail);
+ 		return -ENOMEM;
++	}
+ 
+ 	/* A transmitted buffer comes back once; the slot is what proves it. */
+ 	slot = nss_lent_take(core, skb);
+ 	if (slot < 0) {
++		atomic64_inc(&core->mx_slot_fail);
+ 		dma_unmap_single(core->dev, dma, skb_end_pointer(skb) - skb->head,
+ 				 dir);
+ 		return -ENOBUFS;
+@@ -283,6 +332,7 @@
+ 	scoped_guard(spinlock_bh, &ring->lock) {
+ 		next = (ring->hlos_index + 1) & (NSS_RING_ENTRIES - 1);
+ 		if (next == READ_ONCE(map->h2n_nss_index[qid])) {
++			atomic64_inc(&core->mx_busy);
+ 			nss_lent_put(core, slot);
+ 			dma_unmap_single(core->dev, dma,
+ 					 skb_end_pointer(skb) - skb->head, dir);
+@@ -299,12 +349,7 @@
+ 		desc->payload_offs = skb->data - skb->head;
+ 		desc->payload_len = skb->len;
+ 		desc->mss = 0;
+-		/* Not the frame's priority: the tag is a classid whose upper
+-		 * half selects a shaper node, so a bare priority written here
+-		 * would name node zero. It is filled by whatever assigns the
+-		 * shaping, and nothing does yet.
+-		 */
+-		desc->qos_tag = 0;
++		desc->qos_tag = tag;
+ 		desc->buffer_type = NSS_H2N_BUFFER_PACKET;
+ 		desc->bit_flags = NSS_H2N_FLAG_FIRST_SEGMENT |
+ 				  NSS_H2N_FLAG_LAST_SEGMENT | flags |
+@@ -313,9 +358,9 @@
+ 		if (skb->ip_summed == CHECKSUM_PARTIAL)
+ 			desc->bit_flags |= NSS_H2N_FLAG_GEN_IP_CHECKSUM |
+ 					   NSS_H2N_FLAG_GEN_L4_CHECKSUM;
++		else if (paired && skb->ip_summed == CHECKSUM_UNNECESSARY)
++			desc->bit_flags |= NSS_MX_H2N_NO_GEN;
+ 		desc->opaque = (uintptr_t)skb;
+-
+-		core->tx_posted++;
+ 
+ 		dma_wmb();
+ 		ring->hlos_index = next;
+@@ -550,7 +595,7 @@
+ 					 nss_tx_dir(skb));
+ 		else
+ 			dma_unmap_single(core->dev, NSS_SKB_CB(skb)->dma,
+-					 NSS_EMPTY_BUFFER_ALLOC, DMA_FROM_DEVICE);
++					 core->empty_room, DMA_FROM_DEVICE);
+ 		dev_kfree_skb_any(skb);
+ 	}
+ 
+@@ -587,11 +632,12 @@
+ 	return 0;
+ }
+ 
+-static int nss_refill(struct nss_core *core, int budget)
+-{
++static int nss_refill(struct nss_core *core, int budget, bool sos)
++{
++	enum nss_refill_exit why = NSS_REFILL_BUDGET;
+ 	struct nss_h2n_ring *ring = &core->h2n[NSS_H2N_RING_EMPTY_BUF];
+ 	struct nss_if_mem_map *map = core->if_map;
+-	u32 size = NSS_EMPTY_BUFFER_ALLOC;
++	u32 size = core->empty_room;
+ 	int filled = 0;
+ 	int ret;
+ 
+@@ -603,11 +649,15 @@
+ 		struct sk_buff *skb;
+ 		dma_addr_t dma;
+ 
+-		if (atomic_read(&core->buffers_queued) + filled >= core->pool_size)
++		if (atomic_read(&core->buffers_queued) + filled >= READ_ONCE(core->pool_size)) {
++			why = NSS_REFILL_CEILING;
+ 			break;
+-
+-		if (next == READ_ONCE(map->h2n_nss_index[NSS_H2N_RING_EMPTY_BUF]))
++		}
++
++		if (next == READ_ONCE(map->h2n_nss_index[NSS_H2N_RING_EMPTY_BUF])) {
++			why = NSS_REFILL_RING;
+ 			break;
++		}
+ 
+ 		/* Custody of these buffers passes to the firmware for as long
+ 		 * as it likes, so they are allocated outright rather than
+@@ -615,12 +665,15 @@
+ 		 * flight would pin the whole page it came from.
+ 		 */
+ 		skb = alloc_skb(size, GFP_ATOMIC);
+-		if (!skb)
++		if (!skb) {
++			why = NSS_REFILL_SKB;
+ 			break;
++		}
+ 
+ 		dma = dma_map_single(core->dev, skb->head, size,
+ 				     DMA_FROM_DEVICE);
+ 		if (dma_mapping_error(core->dev, dma)) {
++			why = NSS_REFILL_DMA;
+ 			kfree_skb(skb);
+ 			break;
+ 		}
+@@ -629,6 +682,7 @@
+ 
+ 		ret = nss_lent_take(core, skb);
+ 		if (ret < 0) {
++			why = NSS_REFILL_SLOT;
+ 			dma_unmap_single(core->dev, dma, size, DMA_FROM_DEVICE);
+ 			kfree_skb(skb);
+ 			break;
+@@ -657,6 +711,7 @@
+ 		nss_doorbell(core, NSS_H2N_INTR_EMPTY_BUF);
+ 	}
+ 
++	nss_pressure_refill(core, sos, filled, why);
+ 	return filled;
+ }
+ 
+@@ -681,7 +736,7 @@
+ 	 * when its own pool is low and takes what it needs, so a partial
+ 	 * answer leaves it short and it has to ask again.
+ 	 */
+-	nss_refill(core, NSS_RING_ENTRIES);
++	nss_refill(core, NSS_RING_ENTRIES, true);
+ 
+ 	napi_complete(napi);
+ 	enable_irq(ctx->irq);
+@@ -722,14 +777,6 @@
+ 	while (done < count) {
+ 		struct n2h_descriptor *desc = &ring->desc[ring->hlos_index];
+ 		struct sk_buff *skb = (struct sk_buff *)(uintptr_t)desc->opaque;
+-
+-		/* The message buffer comes back on this ring like everything
+-		 * else, and is the host's own: it is answered rather than
+-		 * freed, and it was never one of the donated buffers.
+-		 */
+-		core->rx_type[desc->buffer_type & 7]++;
+-		if (desc->interface_num < NSS_INTERFACE_MAX)
+-			core->rx_iface[desc->interface_num]++;
+ 
+ 		/* A returned descriptor is only safe to act on when the cookie
+ 		 * names an skb this driver lent AND that skb still records the
+@@ -749,10 +796,7 @@
+ 			if (!ours) {
+ 				atomic64_inc(&core->rx_desync);
+ 				dev_warn_ratelimited(core->dev,
+-						     "n2h: desync cookie %llx buf %x dma %llx type %u q %d - leaked\n",
+-						     desc->opaque, desc->buffer,
+-						     skb && virt_addr_valid((void *)skb) ?
+-						     (u64)NSS_SKB_CB(skb)->dma : 0,
++						     "n2h: desync type %u q %d - leaked\n",
+ 						     desc->buffer_type, qid);
+ 			/* A buffer this driver transmitted comes back on the
+ 			 * same ring, and its descriptor still carries the
+@@ -772,7 +816,6 @@
+ 							     desc->interface_num);
+ 					goto next;
+ 				}
+-				atomic64_inc(&core->tx_done);
+ 				/* A frame sent to a host-side node that the
+ 				 * firmware did not route comes back in its own
+ 				 * buffer, as a packet rather than a completion.
+@@ -792,12 +835,11 @@
+ 				atomic_dec(&core->buffers_queued);
+ 				if (nss_redir_recv(core, desc, skb) ||
+ 				    nss_mesh_recv(core, napi, desc, skb) ||
+-				    nss_data_recv(core, napi, desc, skb))
++				    nss_data_recv(core, napi, desc, skb, qid))
+ 					goto next;
+ 				dma_unmap_single(core->dev, NSS_SKB_CB(skb)->dma,
+-						 NSS_EMPTY_BUFFER_ALLOC,
++						 core->empty_room,
+ 						 DMA_FROM_DEVICE);
+-				nss_ext_take(core, desc, skb);
+ 				nss_notify_recv(core, desc, skb);
+ 				dev_kfree_skb_any(skb);
+ 			}
+@@ -818,7 +860,7 @@
+ 	 * is refused for want of a buffer. The ceiling is the host's, not the
+ 	 * firmware's, which takes whatever it is offered.
+ 	 */
+-	nss_refill(core, NSS_RING_ENTRIES);
++	nss_refill(core, NSS_RING_ENTRIES, false);
+ 
+ 	if (done < budget) {
+ 		napi_complete(napi);
+@@ -885,12 +927,32 @@
+ 	}
+ }
+ 
++/* 12.5-210-HK sends 2092-byte SoC status frames (1068-byte body).
++ * Align the mapping after reserving an additional NET_SKB_PAD.
++ * Change only the donated RX buffers, not host command or TX buffers.
++ */
++static u32 nss_empty_room(const struct nss_core *core)
++{
++	if (core->mx.target && !core->id && core->fw && PAGE_SHIFT == 12 &&
++	    !strcmp(core->fw->name, "12.5") &&
++	    of_machine_is_compatible("linksys,mx5300"))
++		return ALIGN(NSS_MX_STATUS_WIRE + NET_SKB_PAD, SMP_CACHE_BYTES);
++
++	return NSS_EMPTY_BUFFER_ALLOC;
++}
++
+ int nss_rings_start(struct nss_core *core)
+ {
+ 	struct platform_device *pdev = to_platform_device(core->dev);
+ 	unsigned int cpu;
+ 	int i, ret;
+ 
++	/* Firmware selection is complete, no poller is installed yet.
++	 * The preceding boot, if any, has already reclaimed its buffers.
++	 */
++	core->empty_room = nss_empty_room(core);
++	atomic64_set(&core->status_oversize, 0);
++	atomic64_set(&core->status_short, 0);
+ 	core->ndev = alloc_netdev_dummy(0);
+ 	if (!core->ndev)
+ 		return -ENOMEM;
+@@ -898,7 +960,11 @@
+ 	/* Empty buffers fill the table up to the pool ceiling, so transmitted
+ 	 * frames need room of their own beside them.
+ 	 */
+-	ret = nss_lent_init(core, 2 * nss_pool_ceiling());
++	ret = nss_lent_init(core, 2 * core->pool_goal);
++	if (ret == -ENOMEM && core->mx.selected) {
++		nss_mx_lent_fallback(core);
++		ret = nss_lent_init(core, 2 * core->pool_goal);
++	}
+ 	if (ret)
+ 		goto err;
+ 
+--- a/package/kernel/nss-wifi-drv/src/nss_wifili.c
++++ b/package/kernel/nss-wifi-drv/src/nss_wifili.c
+@@ -1,20 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Bringing wifili up against rings the host owns.
+- *
+- * The initialisation message is the largest structure in this ABI and the one
+- * with the most room to be silently misread: a field whose offset moved
+- * between firmware lines is accepted, stored, and produces a data plane that
+- * does not work for reasons nothing reports. It can be checked without a
+- * radio, and it is checked here before there is one.
+- *
+- * The method is refusal: each one-field corruption is refused with its own
+- * error code, so each arm below confirms one offset, and the valid arm that
+- * follows them confirms that the whole structure is acceptable.
+- *
+- * The rings are the host's own coherent memory and nothing consumes them.
+- * That is enough for every check here, because what is under test is the
+- * message rather than the data plane.
+- */
++/* Bind WIFILI to rings provided by the WLAN driver. */
+ 
+ #include <linux/container_of.h>
+ #include <linux/dma-mapping.h>
+@@ -22,8 +7,10 @@
+ #include <linux/ieee80211.h>
+ #include <linux/if_ether.h>
+ #include <linux/igmp.h>
++#include <linux/ktime.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/timekeeping.h>
+ #include <linux/workqueue.h>
+ #include <net/addrconf.h>
+ #include <net/if_inet6.h>
+@@ -33,20 +20,7 @@
+ #include "nss_drv.h"
+ #include <linux/soc/qcom/nss_wifi.h>
+ 
+-/* Small on purpose. Nothing drains these, and the receive ring the firmware
+- * fills from its own pool is the one that would cost something if it were not.
+- */
+-#define NSS_WIFILI_RING_ENTRIES		32
+-#define NSS_WIFILI_ENTRY_WORDS		8
+-/* Transmit descriptors per pool. The firmware holds one for every frame in
+- * flight and refuses the frame when it cannot get one, silently as far as the
+- * host is concerned - only the firmware's own desc_alloc_fail counter shows
+- * it, and at 512 it still dropped frames on a busy radio; at 8192 the counter
+- * stayed at zero. The probe below hands over a single page and keeps a pool
+- * that fits it.
+- */
+ #define NSS_WIFILI_TX_DESC		8192
+-#define NSS_WIFILI_PROBE_TX_DESC	512
+ #define NSS_WIFILI_TX_PROCESSQ		1024
+ 
+ /* The firmware carves both kinds out of the memory given here, at a stride
+@@ -66,41 +40,8 @@
+  */
+ #define NSS_WIFILI_TX_DESC_PAGE		(240 * SZ_1K)
+ 
+-/* The receive buffer the hardware would be programmed with, and the tag block
+- * in front of it. Both are bounds-checked by the firmware, which is why they
+- * are here rather than left zero.
+- */
+-#define NSS_WIFILI_TLV_SIZE		256
+-#define NSS_WIFILI_RX_BUF_LEN		2048
+-
+ /* This SoC, as the firmware enumerates targets. */
+ #define NSS_WIFILI_TARGET_QCA8074V2	24
+-
+-/* Where the per-radio rings begin, which is what tells the firmware to read
+- * their write pointer out of the second shadow array rather than a register.
+- */
+-#define NSS_WIFILI_LMAC_RING_START	128
+-
+-enum nss_wifili_ring_id {
+-	NSS_WIFILI_RING_TCL,
+-	NSS_WIFILI_RING_TX_COMP,
+-	NSS_WIFILI_RING_REO_DEST,
+-	NSS_WIFILI_RING_REO_REINJECT,
+-	NSS_WIFILI_RING_RX_REL,
+-	NSS_WIFILI_RING_REO_EXCEPTION,
+-	NSS_WIFILI_RING_MAX,
+-};
+-
+-/* Which of the deliberate faults to introduce, or none. */
+-enum nss_wifili_fault {
+-	NSS_WIFILI_FAULT_NONE,
+-	NSS_WIFILI_FAULT_RING_ALIGN,
+-	NSS_WIFILI_FAULT_RING_DIR,
+-	NSS_WIFILI_FAULT_RING_ENTRIES,
+-	NSS_WIFILI_FAULT_TARGET,
+-	NSS_WIFILI_FAULT_TLV_SIZE,
+-	NSS_WIFILI_FAULT_RX_BUF_LEN,
+-};
+ 
+ struct nss_wifili_mem {
+ 	void *cpu;
+@@ -108,20 +49,31 @@
+ 	size_t size;
+ };
+ 
+-struct nss_wifili_ctx {
+-	struct nss_wifili_mem ring[NSS_WIFILI_RING_MAX];
+-	struct nss_wifili_mem shadow;
+-	struct nss_wifili_mem doorbell;
+-	struct nss_wifili_mem txdesc;
+-	struct nss_wifili_mem txdescext;
+-};
+-
+ /* The one core that runs wifili. The WLAN driver is loaded and unloaded
+  * independently of this one and knows nothing about which core is which, so
+  * the binding lives here.
+  */
+ static struct nss_core *nss_wifili_core;
+ static DEFINE_MUTEX(nss_wifili_lock);
++
++struct nss_wifili_push_status {
++	bool requested;
++	int rc;
++	u32 response, error;
++	u32 short_msgs, last_len;
++	bool have_tx;
++	struct {
++		u32 used, fail, limit_drop, ext_used, ext_fail;
++	} tx[4];
++	u64 generation, valid, full, bad, last_ms, gap_max_ms;
++	struct {
++		u64 fail, limit, ext_fail;
++		u32 peak, ext_peak;
++	} totals[4];
++	bool post_attempted;
++	int post_rc;
++	u32 post_size, post_low, post_high;
++};
+ 
+ /* One wifili instance: what the WLAN driver said about its rings, and what
+  * the firmware made of them. Instance 0 carries the radios inside the SoC,
+@@ -144,11 +96,12 @@
+ 	/* The descriptor pages, normal ones first, then from txext on the
+ 	 * extension ones.
+ 	 */
+-	struct nss_wifili_mem txdesc[NSS_WIFILI_TX_DESC_PAGES];
++	struct nss_wifili_mem txdesc[NSS_WIFILI_TX_DESC_MAX_PAGES];
+ 	u8 txpages;
+ 	u8 txext;
+ 	struct nss_wifili_device_stats stats;
+ 	u32 stats_seen;
++	struct nss_wifili_push_status push;
+ };
+ 
+ static const struct {
+@@ -162,6 +115,21 @@
+ 
+ static struct nss_wifili_soc nss_wifili_socs[ARRAY_SIZE(nss_wifili_soc_if)];
+ 
++/* Written under nss_wifili_lock. Core boot already holds core->lock,
++ * so taking nss_wifili_lock from there would reverse the lock order.
++ * Publish one boolean and revalidate the complete descriptor at INIT.
++ */
++static bool nss_mx_pair;
++
++static bool nss_mx_pair_valid(const struct nss_wifili_soc *soc)
++{
++	return soc->used && !soc->desc.external &&
++	       soc->desc.target_type == NSS_WIFILI_TARGET_QCA8074V2 &&
++	       soc->pdevs == 2 && soc->desc.num_pdevs == 2 &&
++	       soc->pdev[0].radio_id < 2 && soc->pdev[1].radio_id < 2 &&
++	       soc->pdev[0].radio_id != soc->pdev[1].radio_id;
++}
++
+ static u32 nss_wifili_soc_ifnum(const struct nss_wifili_soc *soc)
+ {
+ 	return nss_wifili_soc_if[soc - nss_wifili_socs].if_num;
+@@ -238,6 +206,8 @@
+ 		return -EBUSY;
+ 
+ 	soc = &nss_wifili_socs[i];
++	if (!desc->external)
++		WRITE_ONCE(nss_mx_pair, false);
+ 	soc->desc = *desc;
+ 	soc->pdevs = 0;
+ 	memset(soc->radio_if, 0xff, sizeof(soc->radio_if));
+@@ -316,6 +286,8 @@
+ 	WRITE_ONCE(soc->desc.link_desc_return, NULL);
+ 	WRITE_ONCE(soc->desc.rx_80211, NULL);
+ 	WRITE_ONCE(soc->desc.peer_stats, NULL);
++	if (!soc->desc.external)
++		WRITE_ONCE(nss_mx_pair, false);
+ 	soc->used = false;
+ 	soc->pdevs = 0;
+ 
+@@ -355,11 +327,10 @@
+ 		return -EINVAL;
+ 
+ 	soc->pdev[soc->pdevs++] = *pdev;
+-
+-	pr_info("nss-wifi-drv: radio %u rxdma id %u base %#x x%u hw %#x/%#x swdesc %u\n",
+-		pdev->radio_id, pdev->rxdma.id, pdev->rxdma.base,
+-		pdev->rxdma.num_entries, pdev->rxdma.hwreg[0],
+-		pdev->rxdma.hwreg[1], pdev->num_rx_swdesc);
++	if (!soc->desc.external)
++		WRITE_ONCE(nss_mx_pair, nss_mx_pair_valid(soc));
++
++	pr_info("nss-wifi-drv: radio %u ready\n", pdev->radio_id);
+ 
+ 	/* After a reset of the WLAN driver, which is the last thing it does
+ 	 * before its interfaces come back.
+@@ -416,6 +387,139 @@
+  * and this may not be deferred.
+  */
+ static DEFINE_SPINLOCK(nss_wifili_stats_lock);
++
++static void nss_wifili_stats_reset(struct nss_wifili_soc *soc)
++{
++	static u64 generation;
++
++	guard(spinlock_bh)(&nss_wifili_stats_lock);
++
++	memset(&soc->stats, 0, sizeof(soc->stats));
++	memset(&soc->push, 0, sizeof(soc->push));
++	soc->push.generation = ++generation;
++	soc->stats_seen = 0;
++}
++
++/* The init script's log may rotate. Keep the result independently of the
++ * data path. An unsuccessful stats request must not take the radio down.
++ */
++static void nss_wifili_stats_result(struct nss_wifili_soc *soc, int rc,
++				    const struct nss_cmn_msg *cm)
++{
++	guard(spinlock_bh)(&nss_wifili_stats_lock);
++
++	soc->push.requested = true;
++	soc->push.rc = rc;
++	soc->push.response = cm->response;
++	soc->push.error = cm->error;
++}
++
++/* QSDK 12.5 nss_wifili_device_stats, body words. Four TCL rings of
++ * three words, four completions of six, four TX pools of nine, four
++ * extension pools of four and three pdev blocks of nine precede REO.
++ * Keep the latest packet only. These fields do not all count deltas.
++ */
++static void nss_wifili_stats_receive(struct nss_wifili_soc *soc,
++				     const struct nss_fw_line *fw,
++				     const struct nss_cmn_msg *cm, u32 len)
++{
++	const size_t head = offsetof(struct nss_wifili_device_stats, rxreo_stats);
++	const struct nss_wifili_msg *m;
++	struct nss_wifili_push_status *p = &soc->push;
++	const u32 *tx;
++	u64 now;
++	int i;
++
++	guard(spinlock_bh)(&nss_wifili_stats_lock);
++
++	soc->push.last_len = len;
++	soc->push.have_tx = false;
++	if (len < offsetof(struct nss_wifili_msg, msg) +
++		  sizeof(struct nss_wifili_stats_sync_msg) - fw->soc_stats_skip) {
++		soc->push.short_msgs++;
++		return;
++	}
++
++	m = container_of_const(cm, struct nss_wifili_msg, cm);
++	memcpy((u8 *)&soc->stats + head,
++	       (const u8 *)&m->msg.wlsoc_stats.stats + head - fw->soc_stats_skip,
++	       sizeof(soc->stats) - head);
++	soc->stats_seen++;
++
++	if (fw->soc_stats_skip || strcmp(fw->name, "12.5"))
++		return;
++	if (cm->version != NSS_HLOS_MESSAGE_VERSION || cm->error ||
++	    cm->response != NSS_CMN_RESPONSE_NOTIFY ||
++	    cm->len != sizeof(struct nss_wifili_stats_sync_msg)) {
++		p->bad++;
++		return;
++	}
++
++	now = ktime_get_boottime_ns() / NSEC_PER_MSEC;
++	if (p->valid && now >= p->last_ms && now - p->last_ms > p->gap_max_ms)
++		p->gap_max_ms = now - p->last_ms;
++	p->last_ms = now;
++	p->valid++;
++	if (len == NSS_MX_STATUS_WIRE)
++		p->full++;
++
++	static_assert(offsetof(struct nss_wifili_device_stats, rxreo_stats) ==
++		      (36 + 4 * 9 + 4 * 4 + 3 * 9) * sizeof(u32));
++	tx = m->msg.wlsoc_stats.stats.rsvd0;
++	for (i = 0; i < ARRAY_SIZE(soc->push.tx); i++) {
++		soc->push.tx[i].used = tx[36 + i * 9];
++		soc->push.tx[i].fail = tx[36 + i * 9 + 1];
++		soc->push.tx[i].limit_drop = tx[36 + i * 9 + 8];
++		soc->push.tx[i].ext_used = tx[72 + i * 4];
++		soc->push.tx[i].ext_fail = tx[72 + i * 4 + 1];
++
++		/* FW 12.5 copies then clears the reporting area. 'used'
++		 * is refreshed from the live count on each copy. Only the
++		 * event increments can be added across notifications.
++		 */
++		p->totals[i].fail += p->tx[i].fail;
++		p->totals[i].limit += p->tx[i].limit_drop;
++		p->totals[i].ext_fail += p->tx[i].ext_fail;
++		if (p->tx[i].used > p->totals[i].peak)
++			p->totals[i].peak = p->tx[i].used;
++		if (p->tx[i].ext_used > p->totals[i].ext_peak)
++			p->totals[i].ext_peak = p->tx[i].ext_used;
++	}
++	soc->push.have_tx = true;
++}
++
++void nss_wifili_health_print(struct seq_file *s)
++{
++	const struct nss_wifili_soc *soc = &nss_wifili_socs[0];
++	struct nss_wifili_push_status p;
++	u32 seen;
++	int i;
++
++	spin_lock_bh(&nss_wifili_stats_lock);
++	p = soc->push;
++	seen = soc->stats_seen;
++	spin_unlock_bh(&nss_wifili_stats_lock);
++
++	seq_printf(s, "stats if %u requested %u rc %d response %u error %u seen %u short %u last_len %u\n",
++		   NSS_INTERFACE_WIFILI, p.requested, p.rc, p.response,
++		   p.error, seen, p.short_msgs, p.last_len);
++	seq_printf(s, "mx_soc generation %llu valid %llu full %llu bad %llu last_ms %llu gap_max_ms %llu\n",
++		   p.generation, p.valid, p.full, p.bad, p.last_ms, p.gap_max_ms);
++	seq_printf(s, "mx_post attempted %u rc %d size %u low %u high %u\n",
++		   p.post_attempted, p.post_rc, p.post_size, p.post_low, p.post_high);
++	if (p.valid)
++		for (i = 0; i < ARRAY_SIZE(p.totals); i++)
++			seq_printf(s, "mx_pool %u peak %u fail %llu limit %llu ext_peak %u ext_fail %llu\n",
++				   i, p.totals[i].peak, p.totals[i].fail,
++				   p.totals[i].limit, p.totals[i].ext_peak,
++				   p.totals[i].ext_fail);
++	if (!p.have_tx)
++		return;
++	for (i = 0; i < ARRAY_SIZE(p.tx); i++)
++		seq_printf(s, "tx_pool %u used %u fail %u limit_drop %u ext_used %u ext_fail %u\n",
++			   i, p.tx[i].used, p.tx[i].fail, p.tx[i].limit_drop,
++			   p.tx[i].ext_used, p.tx[i].ext_fail);
++}
+ 
+ /* What the firmware says about its own receive path. Empty rings and full
+  * rings that drop look identical from the host, and these are what tell them
+@@ -528,21 +632,8 @@
+ 	 * from one that fills and drops. They arrive unasked once statistics
+ 	 * are on, so the newest is kept and read out on demand.
+ 	 */
+-	if (ncm->type == NSS_WIFILI_STATS_MSG &&
+-	    len >= offsetof(struct nss_wifili_msg, msg) +
+-		   sizeof(struct nss_wifili_stats_sync_msg) -
+-		   core->fw->soc_stats_skip) {
+-		const size_t head = offsetof(struct nss_wifili_device_stats,
+-					     rxreo_stats);
+-
+-		m = container_of_const(ncm, struct nss_wifili_msg, cm);
+-		spin_lock_bh(&nss_wifili_stats_lock);
+-		memcpy((u8 *)&soc->stats + head,
+-		       (const u8 *)&m->msg.wlsoc_stats.stats + head -
+-		       core->fw->soc_stats_skip,
+-		       sizeof(soc->stats) - head);
+-		soc->stats_seen++;
+-		spin_unlock_bh(&nss_wifili_stats_lock);
++	if (ncm->type == NSS_WIFILI_STATS_MSG) {
++		nss_wifili_stats_receive(soc, core->fw, ncm, len);
+ 		return;
+ 	}
+ 
+@@ -551,20 +642,14 @@
+ 		  sizeof(struct nss_wifili_soc_linkdesc_buf_info_msg))
+ 		return;
+ 
+-	/* Counted before the way home is looked up, because whether the
+-	 * firmware sends these at all, and how often, is what this rung is
+-	 * measuring: there is no receive to lose yet, and no route back until
+-	 * the shape of what arrives has been read off the device.
+-	 */
+-	atomic64_inc(&core->link_desc_seen);
+-
+ 	home = READ_ONCE(soc->desc.link_desc_return);
+-	if (!home)
+-		return;
++	if (!home) {
++		atomic64_inc(&core->link_desc_missing);
++		return;
++	}
+ 
+ 	m = container_of_const(ncm, struct nss_wifili_msg, cm);
+ 	home(soc->desc.priv, (const u32 *)&m->msg.linkdescinfomsg);
+-	core->link_desc_returned++;
+ }
+ 
+ static void nss_wifili_ring_fill(struct nss_wifili_hal_srng_info *r,
+@@ -584,201 +669,13 @@
+ static int nss_wifili_mem_get(struct nss_core *core, struct nss_wifili_mem *m,
+ 			      size_t size)
+ {
+-	u32 dma;
++	u32 dma = 0;
+ 
+ 	m->size = size;
+ 	m->cpu = nss_mem_alloc(core, size, SMP_CACHE_BYTES, &dma);
+ 	m->dma = dma;
+ 
+ 	return m->cpu ? 0 : -ENOMEM;
+-}
+-
+-static void nss_wifili_srng(struct nss_wifili_hal_srng_info *r,
+-			    const struct nss_wifili_ctx *w,
+-			    enum nss_wifili_ring_id id, u32 dir)
+-{
+-	r->ring_id = id;
+-	r->ring_base_paddr = w->ring[id].dma;
+-	r->num_entries = NSS_WIFILI_RING_ENTRIES;
+-	r->entry_size = NSS_WIFILI_ENTRY_WORDS;
+-	r->ring_dir = dir;
+-	r->flags = 0;
+-
+-	/* The firmware writes the ring's head or tail through this address as
+-	 * if it were a register. Nothing here has a register to give it, so it
+-	 * gets a page of the host's own that no one reads.
+-	 */
+-	r->hwreg_base[0] = w->doorbell.dma;
+-	r->hwreg_base[1] = w->doorbell.dma + id * 16;
+-}
+-
+-static void nss_wifili_init_fill(struct nss_wifili_init_msg *init,
+-				 const struct nss_wifili_ctx *w,
+-				 enum nss_wifili_fault fault)
+-{
+-	init->hssm.shadow_rdptr_mem_addr = w->shadow.dma;
+-	init->hssm.shadow_wrptr_mem_addr = w->shadow.dma + SZ_1K;
+-	init->hssm.lmac_rings_start_id = NSS_WIFILI_LMAC_RING_START;
+-
+-	init->num_tcl_data_rings = 1;
+-	init->num_reo_dest_rings = 1;
+-
+-	nss_wifili_srng(&init->tcl_ring_info[0], w, NSS_WIFILI_RING_TCL, 0);
+-	nss_wifili_srng(&init->tx_comp_ring[0], w, NSS_WIFILI_RING_TX_COMP, 1);
+-	nss_wifili_srng(&init->reo_dest_ring[0], w, NSS_WIFILI_RING_REO_DEST, 1);
+-	nss_wifili_srng(&init->reo_reinject_ring, w,
+-			NSS_WIFILI_RING_REO_REINJECT, 0);
+-	nss_wifili_srng(&init->rx_rel_ring, w, NSS_WIFILI_RING_RX_REL, 1);
+-	nss_wifili_srng(&init->reo_exception_ring, w,
+-			NSS_WIFILI_RING_REO_EXCEPTION, 1);
+-
+-	init->wtdim.num_tx_desc = NSS_WIFILI_PROBE_TX_DESC;
+-	init->wtdim.num_tx_desc_ext = NSS_WIFILI_PROBE_TX_DESC;
+-	init->wtdim.num_pool = 1;
+-	init->wtdim.num_memaddr = 1;
+-	init->wtdim.memory_addr[0] = w->txdesc.dma;
+-	init->wtdim.memory_size[0] = w->txdesc.size;
+-	init->wtdim.num_tx_device_limit = NSS_WIFILI_PROBE_TX_DESC;
+-
+-	init->target_type = NSS_WIFILI_TARGET_QCA8074V2;
+-	init->wrip.tlv_size = NSS_WIFILI_TLV_SIZE;
+-	init->wrip.rx_buf_len = NSS_WIFILI_RX_BUF_LEN;
+-
+-	switch (fault) {
+-	case NSS_WIFILI_FAULT_RING_ALIGN:
+-		init->tcl_ring_info[0].ring_base_paddr |= 1;
+-		break;
+-	case NSS_WIFILI_FAULT_RING_DIR:
+-		init->tcl_ring_info[0].ring_dir = 2;
+-		break;
+-	case NSS_WIFILI_FAULT_RING_ENTRIES:
+-		init->tcl_ring_info[0].num_entries = 64 * 1024;
+-		break;
+-	case NSS_WIFILI_FAULT_TARGET:
+-		init->target_type = 0;
+-		break;
+-	case NSS_WIFILI_FAULT_TLV_SIZE:
+-		init->wrip.tlv_size = 8;
+-		break;
+-	case NSS_WIFILI_FAULT_RX_BUF_LEN:
+-		init->wrip.rx_buf_len = 4096;
+-		break;
+-	case NSS_WIFILI_FAULT_NONE:
+-		break;
+-	}
+-}
+-
+-static int nss_wifili_alloc(struct nss_core *core, struct nss_wifili_ctx *w)
+-{
+-	size_t ring = NSS_WIFILI_RING_ENTRIES * NSS_WIFILI_ENTRY_WORDS * 4;
+-	int i, ret;
+-
+-	for (i = 0; i < NSS_WIFILI_RING_MAX; i++) {
+-		ret = nss_wifili_mem_get(core, &w->ring[i], ring);
+-		if (ret)
+-			return ret;
+-	}
+-
+-	ret = nss_wifili_mem_get(core, &w->shadow, SZ_4K);
+-	if (ret)
+-		return ret;
+-
+-	ret = nss_wifili_mem_get(core, &w->doorbell, SZ_4K);
+-	if (ret)
+-		return ret;
+-
+-	return nss_wifili_mem_get(core, &w->txdesc,
+-				  PAGE_ALIGN(NSS_WIFILI_TX_DESC_MEM(NSS_WIFILI_PROBE_TX_DESC,
+-								    1, NSS_WIFILI_TX_DESC_STRIDE)));
+-}
+-
+-static void nss_wifili_arm(struct nss_core *core, struct seq_file *s,
+-			   struct nss_wifili_msg *m,
+-			   const struct nss_wifili_ctx *w,
+-			   enum nss_wifili_fault fault, const char *what)
+-{
+-	int ret;
+-
+-	memset(m, 0, sizeof(*m));
+-	m->cm.interface = NSS_INTERFACE_WIFILI;
+-	m->cm.type = NSS_WIFILI_INIT_MSG;
+-	nss_wifili_init_fill(&m->msg.init, w, fault);
+-	ret = nss_msg_send(core, m, offsetof(struct nss_wifili_msg, msg) +
+-				    sizeof(m->msg.init));
+-
+-	seq_printf(s, "%-16s rc %d response %u error %u\n", what, ret,
+-		   m->cm.response, m->cm.error);
+-}
+-
+-/* Each refusal confirms the offset of the one field it corrupted; the
+- * acceptance that follows confirms the rest of a structure with a hundred and
+- * fifty fields in it.
+- */
+-int nss_wifili_probe(struct nss_core *core, struct seq_file *s)
+-{
+-	static const struct {
+-		enum nss_wifili_fault fault;
+-		const char *what;
+-	} arms[] = {
+-		{ NSS_WIFILI_FAULT_RING_ALIGN,	"ring alignment:" },
+-		{ NSS_WIFILI_FAULT_RING_DIR,	"ring direction:" },
+-		{ NSS_WIFILI_FAULT_RING_ENTRIES, "ring entries:" },
+-		/* Not refused on this firmware, which is a finding rather than
+-		 * a check: either the target is not validated here or the
+-		 * field is not where this header puts it.
+-		 */
+-		{ NSS_WIFILI_FAULT_TARGET,	"target type:" },
+-		{ NSS_WIFILI_FAULT_TLV_SIZE,	"tlv size:" },
+-		{ NSS_WIFILI_FAULT_RX_BUF_LEN,	"rx buffer len:" },
+-	};
+-	struct nss_wifili_ctx *w;
+-	struct nss_wifili_msg *m;
+-	int i, ret;
+-
+-	/* Only the first run says anything. An initialisation the firmware
+-	 * accepted leaves the radio in a state the next message is judged
+-	 * against, so a second pass answers about the state machine rather
+-	 * than about the field it corrupted.
+-	 */
+-	if (core->wifili_probed) {
+-		seq_puts(s, "wifili:          already initialised, reload for a clean core\n");
+-		return 0;
+-	}
+-
+-	/* Two kilobytes of union, which is more than a kernel stack frame is
+-	 * allowed to carry.
+-	 */
+-	m = kzalloc(sizeof(*m), GFP_KERNEL);
+-	w = kzalloc(sizeof(*w), GFP_KERNEL);
+-	if (!m || !w) {
+-		ret = -ENOMEM;
+-		goto out;
+-	}
+-
+-	ret = nss_wifili_alloc(core, w);
+-	if (ret)
+-		goto out;
+-
+-	for (i = 0; i < ARRAY_SIZE(arms); i++)
+-		nss_wifili_arm(core, s, m, w, arms[i].fault, arms[i].what);
+-
+-	/* Last, because it is a one-way door: an initialisation the firmware
+-	 * accepts leaves the radio in a state only a full teardown returns
+-	 * from, and the teardown needs a radio that a host-invented ring set
+-	 * cannot bring up - the physical-device initialisation that follows
+-	 * this one programs hardware, and with rings the host made up it
+-	 * traps every thread. So the probe stops here, and a second run wants
+-	 * a fresh core.
+-	 */
+-	nss_wifili_arm(core, s, m, w, NSS_WIFILI_FAULT_NONE, "init:");
+-	core->wifili_probed = true;
+-
+-	ret = 0;
+-out:
+-	kfree(w);
+-	kfree(m);
+-
+-	return ret;
+ }
+ 
+ /* Give the firmware a node for one radio and return the number it chose. */
+@@ -855,9 +752,22 @@
+ /* Every virtual device, mesh links included: whose statistics are taken. */
+ static DECLARE_BITMAP(nss_wifili_vdev_live, NSS_INTERFACE_MAX);
+ 
++/* Keep the deployed wifili_rx modulo-32 view. Sum the same deltas
++ * before truncation for long tests and stamp host receive time per VAP.
++ * These totals are not on the wire. Do not splice two users of an ifnum.
++ */
++struct nss_vdev_wide {
++	u64 generation, reports, last_ms, gap_max_ms, short_declared;
++	u64 words[sizeof(struct nss_wifi_vdev_stats_sync_msg) / sizeof(u32)];
++};
++
++static u64 nss_vdev_generation;
++
+ static struct {
+ 	int if_num;
+ 	u32 seen;
++	struct nss_vdev_wide wide;
++	bool valid;
+ 	struct nss_wifi_vdev_stats_sync_msg st;
+ } nss_wifili_vdev_stats[NSS_WIFILI_VDEV_MAX];
+ 
+@@ -878,32 +788,68 @@
+ 	u32 if_num = NSS_INTERFACE_NUM_GET(ncm->interface);
+ 	const struct nss_fw_line *fw = core->fw;
+ 	const struct nss_wifi_vdev_msg *m;
+-	int i;
++	struct nss_vdev_wide *wide;
++	u64 now;
++	const u32 *in;
++	u32 *acc;
++	int i, w, slot = -1;
+ 
+ 	if (ncm->type != NSS_WIFI_VDEV_STATS_MSG ||
+ 	    len < offsetof(struct nss_wifi_vdev_msg, msg) + fw->vdev_stats_len ||
+-	    if_num >= NSS_INTERFACE_MAX ||
+-	    !test_bit(if_num, nss_wifili_vdev_live))
++	    if_num >= NSS_INTERFACE_MAX)
+ 		return;
+ 
+ 	m = container_of_const(ncm, struct nss_wifi_vdev_msg, cm);
+ 
+ 	guard(spinlock_bh)(&nss_wifili_stats_lock);
+ 
++	/* Serialize with clearing a released VAP. A 32-bit report counter
++	 * wrapping through zero must never make a live slot available.
++	 */
++	if (!test_bit(if_num, nss_wifili_vdev_live))
++		return;
++
++	/* Unregistering an earlier VAP leaves a hole. Prefer an existing
++	 * slot even when a free one precedes it in the table.
++	 */
+ 	for (i = 0; i < ARRAY_SIZE(nss_wifili_vdev_stats); i++) {
+-		if (nss_wifili_vdev_stats[i].seen &&
+-		    nss_wifili_vdev_stats[i].if_num != if_num)
++		if (!nss_wifili_vdev_stats[i].valid) {
++			if (slot < 0)
++				slot = i;
+ 			continue;
+-		const u32 *in = (const u32 *)&m->msg.vdev_stats;
+-		u32 *acc = (u32 *)&nss_wifili_vdev_stats[i].st;
+-		int w;
+-
+-		nss_wifili_vdev_stats[i].if_num = if_num;
+-		for (w = 0; w < fw->vdev_stats_len / sizeof(u32); w++)
+-			acc[w + (w >= fw->vdev_stats_hole)] += in[w];
+-		nss_wifili_vdev_stats[i].seen++;
+-		return;
+-	}
++		}
++		if (nss_wifili_vdev_stats[i].if_num == if_num) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot < 0)
++		return;
++
++	in = (const u32 *)&m->msg.vdev_stats;
++	acc = (u32 *)&nss_wifili_vdev_stats[slot].st;
++	wide = &nss_wifili_vdev_stats[slot].wide;
++	now = ktime_get_boottime_ns() / NSEC_PER_MSEC;
++	if (!nss_wifili_vdev_stats[slot].valid)
++		wide->generation = ++nss_vdev_generation;
++	else if (now >= wide->last_ms && now - wide->last_ms > wide->gap_max_ms)
++		wide->gap_max_ms = now - wide->last_ms;
++	wide->last_ms = now;
++	wide->reports++;
++	/* The outer descriptor length is authoritative in the existing
++	 * path. Flag a short inner length without changing that path.
++	 */
++	if (ncm->len < fw->vdev_stats_len)
++		wide->short_declared++;
++	nss_wifili_vdev_stats[slot].if_num = if_num;
++	nss_wifili_vdev_stats[slot].valid = true;
++	for (w = 0; w < fw->vdev_stats_len / sizeof(u32); w++) {
++		int idx = w + (w >= fw->vdev_stats_hole);
++
++		acc[idx] += in[w];
++		wide->words[idx] += in[w];
++	}
++	nss_wifili_vdev_stats[slot].seen++;
+ }
+ 
+ /* A released interface number is handed out again, @if_num < 0 is all. */
+@@ -928,7 +874,7 @@
+ 	for (i = 0; i < ARRAY_SIZE(nss_wifili_vdev_stats); i++) {
+ 		const struct nss_wifi_vdev_stats_sync_msg *v;
+ 
+-		if (!nss_wifili_vdev_stats[i].seen)
++		if (!nss_wifili_vdev_stats[i].valid)
+ 			continue;
+ 		v = &nss_wifili_vdev_stats[i].st;
+ 		seq_printf(s, "vdev if %d reports %u\n",
+@@ -953,6 +899,33 @@
+ 	}
+ }
+ 
++void nss_wifili_pressure_print(struct seq_file *s)
++{
++	int i;
++
++	guard(spinlock_bh)(&nss_wifili_stats_lock);
++
++	for (i = 0; i < ARRAY_SIZE(nss_wifili_vdev_stats); i++) {
++		const struct nss_vdev_wide *w = &nss_wifili_vdev_stats[i].wide;
++
++		if (!nss_wifili_vdev_stats[i].valid)
++			continue;
++#define WIDE(member) w->words[offsetof(struct nss_wifi_vdev_stats_sync_msg, member) / sizeof(u32)]
++		seq_printf(s, "p0_vdev ifn %d generation %llu reports %llu ms %llu gap_max %llu short %llu"
++			   " rx_bytes %llu tx_bytes %llu rcvd %llu enqueue %llu enq_fail %llu"
++			   " desc_fail %llu hw_full %llu dropped %llu dma_fail %llu exception %llu"
++			   " tso %llu segments %llu check_fail %llu\n",
++			   nss_wifili_vdev_stats[i].if_num, w->generation,
++			   w->reports, w->last_ms, w->gap_max_ms, w->short_declared,
++			   WIDE(rx_enqueue_bytes), WIDE(tx_enqueue_bytes), WIDE(tx_rcvd),
++			   WIDE(tx_enqueue_cnt), WIDE(tx_enqueue_fail_cnt),
++			   WIDE(tx_desc_alloc_fail), WIDE(tx_hw_ring_full),
++			   WIDE(dropped), WIDE(tx_dma_map_fail), WIDE(num_tx_exception),
++			   WIDE(tx_tso_pkt), WIDE(tx_num_seg), WIDE(per_pkt_vdev_check_fail));
++#undef WIDE
++	}
++}
++
+ /* Each message carries its own body and its own length.
+  *
+  * Sending one message's length for another is not caught: the firmware reads
+@@ -1162,9 +1135,6 @@
+ 	rcu_assign_pointer(core->iface[if_num], dev);
+ 	set_bit(if_num, nss_wifili_vdev_on);
+ 	set_bit(if_num, nss_wifili_vdev_live);
+-
+-	dev_info(core->dev, "vdev %u on radio %u is interface %d, encap %u decap %u\n",
+-		 vdev_id, radio, if_num, encap, decap);
+ 
+ 	if (ap)
+ 		nss_me_enable(core, if_num);
+@@ -1267,9 +1237,6 @@
+ 	nss_wifili_vdev_tbl[i].vdev_id = vdev_id;
+ 	nss_wifili_vdev_tbl[i].soc = soc;
+ 	set_bit(if_num, nss_wifili_vdev_live);
+-
+-	dev_info(core->dev, "mesh vdev %u on radio %u is interface %d\n",
+-		 vdev_id, radio, if_num);
+ 
+ 	return if_num;
+ }
+@@ -1404,9 +1371,6 @@
+ 	if (!ret && v->cm.error)
+ 		ret = -EIO;
+ 
+-	dev_info(core->dev, "interface %d protects frames with %u\n", if_num,
+-		 v->msg.vdev_cmd.value);
+-
+ 	kfree(v);
+ 
+ 	return ret;
+@@ -1499,6 +1463,11 @@
+ 			   offsetof(struct nss_wifili_msg, msg) + len);
+ 	if (!ret && m->cm.error)
+ 		ret = -EIO;
++	if (!ret && type == NSS_WIFILI_SOC_RESET_MSG && core->mx.target &&
++	    (m->cm.version != NSS_HLOS_MESSAGE_VERSION ||
++	     m->cm.response != NSS_CMN_RESPONSE_ACK ||
++	     m->cm.interface != nss_wifili_soc_ifnum(soc) || m->cm.type != type))
++		ret = -EBADMSG;
+ 
+ 	kfree(m);
+ 
+@@ -1595,13 +1564,6 @@
+ 		return ret;
+ 	}
+ 
+-	/* What the hardware resolves a unicast frame against. A search index
+-	 * or hash of zero is what an unmapped peer looks like, and a frame
+-	 * built on one is dropped after the ring rather than at it.
+-	 */
+-	dev_info(core->dev, "peer %pM: id %u ast_idx %u ast_hash %#x vdev %u\n",
+-		 mac, peer_id, hw_ast_idx, tx_ast_hash, vdev_id);
+-
+ 	nss_wifili_peer_tbl[i].soc = soc;
+ 	nss_wifili_peer_tbl[i].peer_id = peer_id;
+ 	nss_wifili_peer_tbl[i].vdev_id = vdev_id;
+@@ -1637,14 +1599,9 @@
+ 				  NSS_WIFILI_PEER_DELETE_MSG, &pm);
+ 	/* -ENODEV is a core that is no longer running the record. */
+ 	if (ret && ret != -ENODEV) {
+-		dev_warn(core->dev, "peer %pM: delete failed: %d, record kept\n",
+-			 nss_wifili_peer_tbl[i].mac, ret);
+-		return;
+-	}
+-
+-	dev_info(core->dev, "peer %pM: id %u released from vdev %u\n",
+-		 nss_wifili_peer_tbl[i].mac, nss_wifili_peer_tbl[i].peer_id,
+-		 nss_wifili_peer_tbl[i].vdev_id);
++		dev_warn_ratelimited(core->dev, "peer delete failed: %d, record kept\n", ret);
++		return;
++	}
+ 
+ 	dma_free_coherent(core->dev, nss_wifili_peer_tbl[i].size,
+ 			  nss_wifili_peer_tbl[i].mem,
+@@ -2288,112 +2245,62 @@
+ 	}
+ }
+ 
+-/* Hand one frame down, to see whether the firmware takes it.
+- *
+- * Nothing above this yet posts a frame: the WLAN driver refuses transmit while
+- * the offload is on, and the divert that replaces that refusal needs a virtual
+- * device per interface, which needs a peer to be worth having. This is the
+- * step below all of it - a frame the host builds, addressed to the virtual
+- * device the probe already makes, so the data queue and the completion that
+- * comes back can be exercised before any of that exists.
+- *
+- * The frame goes nowhere: with no peer, the firmware has nobody to send it to.
+- * What is being asked is whether the descriptor is consumed and the buffer
+- * handed back, which is the whole of the transmit contract minus its purpose.
+- */
+-/* Which virtual device the probe posts to. A frame this driver builds reaches
+- * the transmit ring on the first one; whether it does on the second is what
+- * separates a frame the firmware will not take from a device it will not send
+- * on.
+- */
+-static unsigned int nss_wifili_probe_vdev;
+-module_param_named(probe_vdev, nss_wifili_probe_vdev, uint, 0644);
+-MODULE_PARM_DESC(probe_vdev, "which virtual device the transmit probe posts to");
+-
+-static u8 nss_wifili_probe_dst[ETH_ALEN];
+-module_param_array_named(probe_dst, nss_wifili_probe_dst, byte, NULL, 0644);
+-MODULE_PARM_DESC(probe_dst, "destination for the transmit probe, unset for broadcast");
+-
+-int nss_wifili_tx(struct seq_file *s)
+-{
+-	struct nss_core *core = nss_wifili_core;
+-	u64 before, after;
+-	struct sk_buff *skb;
+-	int i, ret, if_num, sent = 0;
+-
+-	if (!core || !core->running)
+-		return -ENODEV;
+-
+-	if (nss_wifili_probe_vdev >= ARRAY_SIZE(nss_wifili_vdev_tbl))
+-		return -EINVAL;
+-
+-	if_num = nss_wifili_vdev_tbl[nss_wifili_probe_vdev].dev ?
+-		 nss_wifili_vdev_tbl[nss_wifili_probe_vdev].if_num : -1;
+-	if (if_num < 0) {
+-		seq_puts(s, "no virtual device: bring a WLAN interface up first\n");
+-		return 0;
+-	}
+-
+-	before = atomic64_read(&core->tx_done);
+-
+-	for (i = 0; i < 8; i++) {
+-		skb = alloc_skb(128 + NET_SKB_PAD, GFP_KERNEL);
+-		if (!skb)
+-			break;
+-		skb_reserve(skb, NET_SKB_PAD);
+-		/* A broadcast frame of its own making: destination, source and
+-		 * an ethertype nothing claims, so nothing downstream of a
+-		 * firmware that did forward it would act on one.
+-		 */
+-		memset(skb_put(skb, 60), 0, 60);
+-		memset(skb->data, 0xff, ETH_ALEN);
+-		/* A destination the firmware has to resolve to a peer, when one
+-		 * is named. Broadcast needs no lookup, so the two together say
+-		 * whether a lookup is what a frame dies on.
+-		 */
+-		if (!is_zero_ether_addr(nss_wifili_probe_dst))
+-			ether_addr_copy(skb->data, nss_wifili_probe_dst);
+-		skb->data[12] = 0x88;
+-		skb->data[13] = 0xb5;
+-
+-		ret = nss_data_send(core, skb, if_num, 0);
+-		if (ret) {
+-			dev_kfree_skb_any(skb);
+-			seq_printf(s, "post %d: rc %d\n", i, ret);
+-			break;
+-		}
+-		sent++;
+-	}
+-
+-	msleep(200);
+-	after = atomic64_read(&core->tx_done);
+-
+-	seq_printf(s, "posted %d to interface %d, completed %llu\n",
+-		   sent, if_num, after - before);
+-
+-	return 0;
+-}
+-
+-/* Start the firmware's Wi-Fi data plane on the rings the WLAN driver owns.
+- *
+- * This is where the ring set stops being invented. Everything the probe above
+- * could not reach - the physical-device initialisation, which programs
+- * hardware, and the start that puts the firmware's workers on the rings -
+- * needs rings that exist, and these are them.
+- */
+-/* The Wi-Fi share of the payload pool, and the transmit budget a radio is
+- * given for each of the four peer-count ranges. Both are what the working
+- * configuration puts on the wire on this board.
++/* Start WIFILI on the rings the WLAN driver owns. */
++/* Explicit settings for non-profile use. The board profile is applied
++ * only to the internal pair after both registration and firmware checks.
+  */
+ static unsigned int nss_wifili_payloads = 8192;
+ module_param_named(payloads, nss_wifili_payloads, uint, 0644);
+ 
+ static unsigned int nss_wifili_radio_bufs = 8192;
+ module_param_named(radio_bufs, nss_wifili_radio_bufs, uint, 0644);
++
++static void nss_mx_post_probe(struct nss_core *core, struct nss_wifili_soc *soc)
++{
++	u32 size = 0, low = 0, high = 0;
++	int rc;
++
++	/* empty_room above the default is only selected on MX5300 core 0
++	 * with 4 KiB pages and line 12.5. Do not query other combinations.
++	 */
++	if (core->empty_room <= NSS_EMPTY_BUFFER_ALLOC ||
++	    soc->desc.external || soc->pdevs != 2 ||
++	    soc->desc.target_type != NSS_WIFILI_TARGET_QCA8074V2)
++		return;
++
++	rc = nss_mx_get_post_water(core, &size, &low, &high);
++	guard(spinlock_bh)(&nss_wifili_stats_lock);
++	soc->push.post_attempted = true;
++	soc->push.post_rc = rc;
++	soc->push.post_size = size;
++	soc->push.post_low = low;
++	soc->push.post_high = high;
++}
+ 
+ static unsigned int nss_wifili_mem_profile;
+ module_param_named(mem_profile, nss_wifili_mem_profile, uint, 0644);
+ MODULE_PARM_DESC(mem_profile, "memory profile the firmware sizes its pools from");
++
++/* S19 checks the two platform wiphys in allocation order. A value of
++ * two means no live band information. The 216960 board fallback is
++ * internal pdev 0 = 5 GHz, pdev 1 = 2.4 GHz. PCI radios are unrelated.
++ */
++static unsigned int nss_mx_2g = 2;
++module_param_named(mx5300_2g, nss_mx_2g, uint, 0644);
++MODULE_PARM_DESC(mx5300_2g, "Internal 2.4 GHz pdev index from S19, 2 uses the board order");
++
++bool nss_mx_wifi_ready(struct nss_core *core)
++{
++	struct nss_mx_profile *p = &core->mx;
++	u32 id = READ_ONCE(nss_mx_2g);
++
++	p->band2 = id <= 1 ? id : 1;
++	p->detected = id <= 1;
++	p->payloads = READ_ONCE(nss_wifili_payloads);
++	p->radio = READ_ONCE(nss_wifili_radio_bufs);
++	return READ_ONCE(nss_mx_pair) && p->payloads == 8192 &&
++	       p->radio == 8192 && !READ_ONCE(nss_wifili_mem_profile);
++}
+ 
+ /* How many payloads a radio may carve for its own receive.
+  *
+@@ -2408,7 +2315,7 @@
+ 
+ static int nss_wifili_radio_buf_cfg(struct nss_core *core,
+ 				    const struct nss_wifili_soc *soc, int if_num,
+-				    u32 bufs)
++				    const u32 bufs[NSS_WIFILI_BUF_RANGES])
+ {
+ 	struct nss_wifili_msg *m __free(kfree) = kzalloc(sizeof(*m), GFP_KERNEL);
+ 	u32 range;
+@@ -2422,10 +2329,10 @@
+ 		m->cm.interface = nss_wifili_soc_ifnum(soc);
+ 		m->cm.type = NSS_WIFILI_RADIO_BUF_CFG;
+ 		m->msg.radiocfgmsg.radio_if_num = if_num;
+-		m->msg.radiocfgmsg.radiomsg.radiobufcfgmsg.buf_cnt = bufs;
++		m->msg.radiocfgmsg.radiomsg.radiobufcfgmsg.buf_cnt = bufs[range];
+ 		m->msg.radiocfgmsg.radiomsg.radiobufcfgmsg.range = range;
+ 
+-		ret = nss_msg_send(core, m,
++		ret = nss_mx_exchange(core, m,
+ 				   offsetof(struct nss_wifili_msg, msg) +
+ 				   sizeof(m->msg.radiocfgmsg));
+ 		if (ret)
+@@ -2472,12 +2379,17 @@
+ 		size_t size = min_t(size_t, len, NSS_WIFILI_TX_DESC_PAGE);
+ 		int ret;
+ 
+-		if (soc->txpages == NSS_WIFILI_TX_DESC_PAGES)
++		if (soc->txpages >= ARRAY_SIZE(soc->txdesc))
+ 			return -ENOSPC;
+ 		ret = nss_wifili_mem_get(core, &soc->txdesc[soc->txpages],
+ 					 PAGE_ALIGN(size));
+ 		if (ret)
+ 			return ret;
++		/* Keep page-aligned DMA backing. Describe only the requested
++		 * descriptor bytes, as in ath11k_nss_tx_desc_mem_alloc().
++		 * nss_mem_free() uses the backing allocation's own size.
++		 */
++		soc->txdesc[soc->txpages].size = size;
+ 		soc->txpages++;
+ 		len -= size;
+ 	}
+@@ -2534,7 +2446,177 @@
+ 
+ 	soc->started = false;
+ 	core->wifili_started = nss_wifili_any_started();
++	if (!soc->desc.external) {
++		core->mx.tx = 0;
++		core->mx.radio_ack = 0;
++	}
++	if ((ret || core->mx.blocked) && core->mx.target) {
++		/* No confirmed reset. nss_mem_free_all() owns these on halt. */
++		core->mx.blocked = true;
++		return;
++	}
+ 	nss_wifili_txdesc_free(core, soc);
++}
++
++/* The 12.5 payload includes a second address table. The legacy retail
++ * message has different offsets. Lock the local ABI at compile time.
++ */
++static_assert(sizeof(struct nss_wifili_tx_desc_addtnl_mem_msg) == 516);
++static_assert(offsetof(struct nss_wifili_init_msg, flags) == 18);
++static_assert(offsetof(struct nss_wifili_init_msg, wtdim) == 560);
++static_assert(offsetof(struct nss_wifili_init_msg, wtdam) == 864);
++static_assert(offsetof(struct nss_wifili_init_msg, tx_sw_internode_queue_size) == 1380);
++static_assert(sizeof(struct nss_wifili_init_msg) == 1384);
++static_assert(NSS_WIFILI_TX_DESC_MAX_PAGES < 256);
++
++/* Publish exactly the allocated pages after both runs have succeeded.
++ * The first extended descriptor may be in the primary address table.
++ */
++static void nss_wifili_tx_tables(const struct nss_wifili_soc *soc,
++				 struct nss_wifili_init_msg *init)
++{
++	struct nss_wifili_tx_desc_addtnl_mem_msg *more = &init->wtdam;
++	struct nss_wifili_tx_desc_init_msg *cfg = &init->wtdim;
++	unsigned int i, j;
++
++	memset(more, 0, sizeof(*more));
++	init->flags &= ~NSS_WIFILI_F_ADDTNL_SEG;
++	cfg->num_memaddr = min_t(u32, soc->txpages, NSS_WIFILI_TX_DESC_PAGES);
++	for (i = 0; i < cfg->num_memaddr; i++) {
++		cfg->memory_addr[i] = soc->txdesc[i].dma;
++		cfg->memory_size[i] = soc->txdesc[i].size;
++	}
++	for (j = 0; i < soc->txpages; i++, j++) {
++		more->addtnl_memory_addr[j] = soc->txdesc[i].dma;
++		more->addtnl_memory_size[j] = soc->txdesc[i].size;
++	}
++	more->num_addtnl_addr = j;
++	if (j)
++		init->flags |= NSS_WIFILI_F_ADDTNL_SEG;
++}
++
++static int nss_mx_alloc_runs(struct nss_core *core, struct nss_wifili_soc *soc,
++			     u32 count)
++{
++	size_t normal, extended;
++	int ret;
++
++	if (!soc->pdevs || soc->pdevs > NSS_WIFILI_MAX_PDEV_NUM_MSG ||
++	    soc->txpages || soc->txext)
++		return -EINVAL;
++	normal = NSS_WIFILI_TX_DESC_MEM(count, soc->pdevs, NSS_WIFILI_TX_DESC_STRIDE);
++	extended = NSS_WIFILI_TX_DESC_MEM(count, soc->pdevs, NSS_WIFILI_TX_DESC_EXT_STRIDE);
++	if (DIV_ROUND_UP(normal, NSS_WIFILI_TX_DESC_PAGE) +
++	    DIV_ROUND_UP(extended, NSS_WIFILI_TX_DESC_PAGE) > ARRAY_SIZE(soc->txdesc))
++		return -ENOSPC;
++	ret = nss_wifili_txdesc_get(core, soc, normal);
++	if (!ret) {
++		soc->txext = soc->txpages;
++		ret = nss_wifili_txdesc_get(core, soc, extended);
++	}
++	if (ret)
++		nss_wifili_txdesc_free(core, soc);
++	return ret;
++}
++
++/* Only core->lock is needed for the unpublished, per-boot reservation.
++ * nss_mem_alloc tracks the coherent memory until transfer or release.
++ */
++int nss_mx_stage_tx(struct nss_core *core)
++{
++	struct nss_wifili_soc *s;
++	int ret;
++
++	if (core->mx.staged)
++		return -EBUSY;
++	s = kzalloc(sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++	s->pdevs = 2;
++	ret = nss_mx_alloc_runs(core, s, NSS_MX_TX);
++	if (ret) {
++		kfree(s);
++		return ret;
++	}
++	core->mx.staged = s;
++	return 0;
++}
++
++void nss_mx_drop_stage(struct nss_core *core)
++{
++	struct nss_wifili_soc *s = core->mx.staged;
++
++	if (s) {
++		core->mx.staged = NULL;
++		nss_wifili_txdesc_free(core, s);
++		kfree(s);
++	}
++}
++
++static int nss_wifili_tx_layout(struct nss_core *core, struct nss_wifili_soc *soc,
++				struct nss_wifili_init_msg *init)
++{
++	struct nss_wifili_tx_desc_init_msg *cfg = &init->wtdim;
++	struct nss_mx_profile *p = &core->mx;
++	u32 count = NSS_WIFILI_TX_DESC;
++	int ret;
++
++	if (p->blocked || soc->txpages || soc->txext)
++		return -EBUSY;
++	if (p->active && !soc->desc.external) {
++		if (!nss_mx_pair_valid(soc))
++			return -EINVAL;
++		count = NSS_MX_TX;
++	}
++	if (count == NSS_MX_TX && p->staged) {
++		struct nss_wifili_soc *held = p->staged;
++
++		if (held->txpages != 65 || held->txext != 22)
++			return -EINVAL;
++		memcpy(soc->txdesc, held->txdesc, sizeof(soc->txdesc));
++		soc->txpages = held->txpages;
++		soc->txext = held->txext;
++		p->staged = NULL;
++		kfree(held);
++	} else {
++		/* Includes Wi-Fi re-registration on a core that stayed up. */
++		ret = nss_mx_alloc_runs(core, soc, count);
++		if (ret)
++			return ret;
++	}
++
++	memset(cfg, 0, sizeof(*cfg));
++	/* One descriptor pool per radio. The message carries a separate count
++	 * for each, and the firmware reaps a pool per radio whatever the count
++	 * says, so a pool left at zero is one it reaps against and never
++	 * sized.
++	 */
++	cfg->num_pool = soc->pdevs;
++	cfg->num_tx_desc = count;
++	cfg->num_tx_desc_ext = count;
++	if (soc->pdevs > 1) {
++		cfg->num_tx_desc_2 = count;
++		cfg->num_tx_desc_ext_2 = count;
++	}
++	if (soc->pdevs > 2) {
++		cfg->num_tx_desc_3 = count;
++		cfg->num_tx_desc_ext_3 = count;
++	}
++
++	nss_wifili_tx_tables(soc, init);
++	cfg->ext_desc_page_num = soc->txext;
++	cfg->num_tx_device_limit = count * soc->pdevs;
++	return 0;
++}
++
++static void nss_mx_ranges(const struct nss_mx_profile *p, u32 radio, u32 depth,
++			  u32 manual, u32 buf[NSS_WIFILI_BUF_RANGES])
++{
++	unsigned int i;
++
++	for (i = 0; i < NSS_WIFILI_BUF_RANGES; i++)
++		buf[i] = depth != NSS_MX_TX ? manual :
++			 radio == p->band2 && i < 3 ? NSS_MX_2G_LOW : NSS_MX_TX;
+ }
+ 
+ static int nss_wifili_soc_start(struct nss_core *core,
+@@ -2545,30 +2627,37 @@
+ 	struct nss_wifili_msg *m;
+ 	bool first = !core->wifili_probed;
+ 	bool inited = false;
++	struct nss_mx_profile *p = &core->mx;
++	u32 tx_count = 0, radio_limit, payloads, bufs[NSS_WIFILI_BUF_RANGES];
++	bool paired;
+ 	int i, ret;
+ 
+ 	m = kzalloc(sizeof(*m), GFP_KERNEL);
+-	if (!m)
++	if (!m) {
++		if (!desc->external)
++			p->start_rc = -ENOMEM;
+ 		return -ENOMEM;
+-
+-	/* The transmit descriptors are the firmware's to carve up and the
+-	 * host's to provide, so they are not part of what the WLAN driver
+-	 * describes.
+-	 */
+-	ret = nss_wifili_txdesc_get(core, soc,
+-				    NSS_WIFILI_TX_DESC_MEM(NSS_WIFILI_TX_DESC,
+-							   soc->pdevs,
+-							   NSS_WIFILI_TX_DESC_STRIDE));
++	}
++
++	nss_wifili_stats_reset(soc);
++
++	ret = nss_wifili_tx_layout(core, soc, &m->msg.init);
+ 	if (ret)
+ 		goto out;
+-
+-	soc->txext = soc->txpages;
+-	ret = nss_wifili_txdesc_get(core, soc,
+-				    NSS_WIFILI_TX_DESC_MEM(NSS_WIFILI_TX_DESC,
+-							   soc->pdevs,
+-							   NSS_WIFILI_TX_DESC_EXT_STRIDE));
+-	if (ret)
+-		goto out;
++	tx_count = m->msg.init.wtdim.num_tx_desc;
++
++	paired = tx_count == NSS_MX_TX;
++	radio_limit = p->radio ? p->radio : READ_ONCE(nss_wifili_radio_bufs);
++	payloads = p->active ? NSS_MX_WIFI :
++		   (p->payloads ? p->payloads : READ_ONCE(nss_wifili_payloads));
++	if (!desc->external) {
++		p->radio_ack = 0;
++		p->tx = 0;
++		p->main = m->msg.init.wtdim.num_memaddr;
++		p->additional = m->msg.init.wtdam.num_addtnl_addr;
++		p->ext_start = m->msg.init.wtdim.ext_desc_page_num;
++		memset(p->ranges, 0, sizeof(p->ranges));
++	}
+ 
+ 	m->cm.interface = ifnum;
+ 	m->cm.type = NSS_WIFILI_INIT_MSG;
+@@ -2586,7 +2675,7 @@
+ 	 * size and the header names no constants for it, so it is a parameter
+ 	 * to be swept rather than a number to be guessed.
+ 	 */
+-	m->msg.init.soc_mem_profile = nss_wifili_mem_profile;
++	m->msg.init.soc_mem_profile = paired ? 0 : READ_ONCE(nss_wifili_mem_profile);
+ 
+ 	for (i = 0; i < desc->num_tcl; i++) {
+ 		nss_wifili_ring_fill(&m->msg.init.tcl_ring_info[i],
+@@ -2605,32 +2694,6 @@
+ 	nss_wifili_ring_fill(&m->msg.init.reo_exception_ring,
+ 			     &desc->reo_exception);
+ 
+-	/* One descriptor pool per radio. The message carries a separate count
+-	 * for each, and the firmware reaps a pool per radio whatever the count
+-	 * says, so a pool left at zero is one it reaps against and never
+-	 * sized.
+-	 */
+-	m->msg.init.wtdim.num_pool = soc->pdevs;
+-	m->msg.init.wtdim.num_tx_desc = NSS_WIFILI_TX_DESC;
+-	m->msg.init.wtdim.num_tx_desc_ext = NSS_WIFILI_TX_DESC;
+-	if (soc->pdevs > 1) {
+-		m->msg.init.wtdim.num_tx_desc_2 = NSS_WIFILI_TX_DESC;
+-		m->msg.init.wtdim.num_tx_desc_ext_2 = NSS_WIFILI_TX_DESC;
+-	}
+-	if (soc->pdevs > 2) {
+-		m->msg.init.wtdim.num_tx_desc_3 = NSS_WIFILI_TX_DESC;
+-		m->msg.init.wtdim.num_tx_desc_ext_3 = NSS_WIFILI_TX_DESC;
+-	}
+-
+-	m->msg.init.wtdim.num_memaddr = soc->txpages;
+-	for (i = 0; i < soc->txpages; i++) {
+-		m->msg.init.wtdim.memory_addr[i] = soc->txdesc[i].dma;
+-		m->msg.init.wtdim.memory_size[i] = soc->txdesc[i].size;
+-	}
+-	m->msg.init.wtdim.ext_desc_page_num = soc->txext;
+-	m->msg.init.wtdim.num_tx_device_limit = NSS_WIFILI_TX_DESC *
+-						soc->pdevs;
+-
+ 	/* Left at zero, the core takes a range trap seconds after it starts. */
+ 	m->msg.init.tx_sw_internode_queue_size = NSS_WIFILI_TX_PROCESSQ;
+ 
+@@ -2638,70 +2701,17 @@
+ 	m->msg.init.wrip.tlv_size = desc->tlv_size;
+ 	m->msg.init.wrip.rx_buf_len = desc->rx_buf_len;
+ 
+-	/* A fault in the firmware's transmit path names a descriptor by a page
+-	 * and an offset within it, both of which are the host's. Print what was
+-	 * handed over so a trapped address can be told apart from a stray one.
+-	 */
+-	dev_info(core->dev,
+-		 "wifili: txdesc %pad ext %pad, %u+%u pages, %u pools, %u tcl, %u reo\n",
+-		 &soc->txdesc[0].dma, &soc->txdesc[soc->txext].dma,
+-		 soc->txext, soc->txpages - soc->txext, soc->pdevs,
+-		 desc->num_tcl, desc->num_reo);
+-	for (i = 0; i < desc->num_tcl; i++)
+-		dev_info(core->dev,
+-			 "wifili: tcl%d id %u base %#x x%u  txcomp id %u base %#x x%u hw %#x/%#x  tclhw %#x/%#x tcle %u\n",
+-			 i, desc->tcl[i].id,
+-			 desc->tcl[i].base,
+-			 desc->tcl[i].num_entries,
+-			 desc->txcomp[i].id,
+-			 desc->txcomp[i].base,
+-			 desc->txcomp[i].num_entries,
+-			 desc->txcomp[i].hwreg[0],
+-			 desc->txcomp[i].hwreg[1],
+-			 desc->tcl[i].hwreg[0],
+-			 desc->tcl[i].hwreg[1],
+-			 desc->tcl[i].entry_size);
+-	/* Where the ring pointers really live. A ring's head and tail are not
+-	 * all in its registers: the pointer the other side publishes is in one
+-	 * of two shared arrays, indexed by the ring's own number in one and by
+-	 * its number less the first local-MAC ring in the other. Printing the
+-	 * bases is what makes those readable as ordinary memory, which is the
+-	 * only safe way to read them.
+-	 */
+-	dev_info(core->dev,
+-		 "wifili: shadow rd %#x wr %#x lmac from %u\n",
+-		 desc->shadow_rd, desc->shadow_wr,
+-		 desc->lmac_ring_start);
+-	/* The receive rings, for the same reason and one more: whether the
+-	 * firmware ever puts a buffer in the ring the hardware writes into is
+-	 * the difference between a receive path that is misrouted and one
+-	 * that never starts, and the two look identical from the host.
+-	 */
+-	for (i = 0; i < desc->num_reo; i++)
+-		dev_info(core->dev,
+-			 "wifili: reo%d id %u base %#x x%u hw %#x/%#x\n",
+-			 i, desc->reo_dest[i].id,
+-			 desc->reo_dest[i].base,
+-			 desc->reo_dest[i].num_entries,
+-			 desc->reo_dest[i].hwreg[0],
+-			 desc->reo_dest[i].hwreg[1]);
+-	for (i = 0; i < soc->pdevs; i++)
+-		dev_info(core->dev,
+-			 "wifili: radio %u rxdma id %u base %#x x%u hw %#x/%#x swdesc %u\n",
+-			 soc->pdev[i].radio_id,
+-			 soc->pdev[i].rxdma.id,
+-			 soc->pdev[i].rxdma.base,
+-			 soc->pdev[i].rxdma.num_entries,
+-			 soc->pdev[i].rxdma.hwreg[0],
+-			 soc->pdev[i].rxdma.hwreg[1],
+-			 soc->pdev[i].num_rx_swdesc);
+-
+-	ret = nss_msg_send(core, m, offsetof(struct nss_wifili_msg, msg) +
++	ret = nss_mx_exchange(core, m, offsetof(struct nss_wifili_msg, msg) +
+ 				    sizeof(m->msg.init));
+-	seq_printf(s, "%-14s rc %d response %u error %u\n", "soc init:", ret,
+-		   m->cm.response, m->cm.error);
+-	if (ret)
++	if (ret || m->cm.response || m->cm.error)
++		seq_printf(s, "%-14s rc %d response %u error %u\n", "soc init:", ret,
++			   m->cm.response, m->cm.error);
++	if (ret) {
++		/* A late INIT may own the pages. Reclaim only on core halt. */
++		if ((ret == -ETIMEDOUT || ret == -EBADMSG) && p->target)
++			p->blocked = true;
+ 		goto out;
++	}
+ 	inited = true;
+ 
+ 	/* The receive rings are filled from the firmware's Wi-Fi share of the
+@@ -2710,11 +2720,16 @@
+ 	 * runs when they are. The share is the core's, set once per boot.
+ 	 */
+ 	if (first) {
+-		ret = nss_wifi_pool_set(core, nss_wifili_payloads);
+-		seq_printf(s, "%-14s rc %d (%u payloads)\n", "wifi pool:", ret,
+-			   nss_wifili_payloads);
++		ret = nss_wifi_pool_set(core, payloads);
+ 		if (ret)
++			seq_printf(s, "%-14s rc %d (%u payloads)\n", "wifi pool:", ret,
++				   payloads);
++		if (ret) {
++			if ((ret == -ETIMEDOUT || ret == -EBADMSG) && p->active)
++				p->blocked = true;
+ 			goto out;
++		}
++		p->wifi_ack = payloads;
+ 	}
+ 	core->wifili_probed = true;
+ 
+@@ -2727,8 +2742,9 @@
+ 		 */
+ 		if_num = nss_wifili_radio_alloc(core, soc);
+ 		soc->radio_if[i] = if_num;
+-		seq_printf(s, "radio %u node:  if_num %d\n",
+-			   soc->pdev[i].radio_id, if_num);
++		if (if_num < 0)
++			seq_printf(s, "radio %u node:  if_num %d\n",
++				   soc->pdev[i].radio_id, if_num);
+ 		if (if_num < 0) {
+ 			ret = if_num;
+ 			goto out;
+@@ -2743,12 +2759,13 @@
+ 		m->msg.pdevmsg.lmac_id = soc->pdev[i].lmac_id;
+ 		m->msg.pdevmsg.target_pdev_id = soc->pdev[i].target_pdev_id;
+ 		m->msg.pdevmsg.num_rx_swdesc = soc->pdev[i].num_rx_swdesc;
+-		ret = nss_msg_send(core, m,
++		ret = nss_mx_exchange(core, m,
+ 				   offsetof(struct nss_wifili_msg, msg) +
+ 				   sizeof(m->msg.pdevmsg));
+-		seq_printf(s, "radio %u init:  rc %d response %u error %u\n",
+-			   soc->pdev[i].radio_id, ret, m->cm.response,
+-			   m->cm.error);
++		if (ret || m->cm.response || m->cm.error)
++			seq_printf(s, "radio %u init:  rc %d response %u error %u\n",
++				   soc->pdev[i].radio_id, ret, m->cm.response,
++				   m->cm.error);
+ 		if (ret)
+ 			goto out;
+ 
+@@ -2763,31 +2780,41 @@
+ 		m->cm.interface = ifnum;
+ 		m->cm.type = NSS_WIFILI_STATS_V2_CFG_MSG;
+ 		m->msg.scm.cfg = 0;
+-		ret = nss_msg_send(core, m,
++		ret = nss_mx_exchange(core, m,
+ 				   offsetof(struct nss_wifili_msg, msg) +
+ 				   sizeof(m->msg.scm));
+-		seq_printf(s, "radio %u v2stats: rc %d\n",
+-			   soc->pdev[i].radio_id, ret);
++		if (ret)
++			seq_printf(s, "radio %u v2stats: rc %d\n",
++				   soc->pdev[i].radio_id, ret);
+ 		if (ret)
+ 			goto out;
+ 
+-		ret = nss_wifili_radio_buf_cfg(core, soc, if_num,
+-					       nss_wifili_radio_bufs);
+-		seq_printf(s, "radio %u bufs:  rc %d (%u per range)\n",
+-			   soc->pdev[i].radio_id, ret,
+-			   nss_wifili_radio_bufs);
++		nss_mx_ranges(p, soc->pdev[i].radio_id, tx_count, radio_limit, bufs);
++		ret = nss_wifili_radio_buf_cfg(core, soc, if_num, bufs);
++		if (ret)
++			seq_printf(s, "radio %u bufs: rc %d (%u %u %u %u)\n",
++				   soc->pdev[i].radio_id, ret, bufs[0], bufs[1], bufs[2], bufs[3]);
+ 		if (ret)
+ 			goto out;
++		if (!desc->external && soc->pdev[i].radio_id < 2) {
++			u32 id = soc->pdev[i].radio_id;
++
++			memcpy(p->ranges[id], bufs, sizeof(bufs));
++			p->radio_ack |= BIT(id);
++		}
+ 	}
+ 
+ 	memset(m, 0, sizeof(*m));
+ 	m->cm.interface = ifnum;
+ 	m->cm.type = NSS_WIFILI_START_MSG;
+-	ret = nss_msg_send(core, m, offsetof(struct nss_wifili_msg, msg));
+-	seq_printf(s, "%-14s rc %d response %u error %u\n", "start:", ret,
+-		   m->cm.response, m->cm.error);
++	ret = nss_mx_exchange(core, m, offsetof(struct nss_wifili_msg, msg));
++	if (ret || m->cm.response || m->cm.error)
++		seq_printf(s, "%-14s rc %d response %u error %u\n", "start:", ret,
++			   m->cm.response, m->cm.error);
+ 	if (!ret) {
+ 		soc->started = true;
++		if (!desc->external)
++			p->tx = tx_count;
+ 		core->wifili_started = true;
+ 		if (ifnum == NSS_INTERFACE_WIFILI)
+ 			core->mesh_capable = core->fw->mesh &&
+@@ -2796,8 +2823,17 @@
+ 
+ 		if (first) {
+ 			ret = nss_wifili_vdev_next_hop(core);
+-			seq_printf(s, "%-14s rc %d\n", "next hop:", ret);
++			if (ret)
++				seq_printf(s, "%-14s rc %d\n", "next hop:", ret);
+ 		}
++
++		if (paired) {
++			p->queue_rc = nss_mx_queue_limit(core);
++			if (p->queue_rc)
++				seq_printf(s, "n2h queue: rc %d limit %u\n",
++					   p->queue_rc, NSS_MX_QLIMIT);
++		}
++		nss_mx_post_probe(core, soc);
+ 
+ 		/* Ask for the statistics push. The firmware raises no wifili
+ 		 * message at all until it is asked, so a receive path that
+@@ -2814,21 +2850,26 @@
+ 		m->cm.interface = ifnum;
+ 		m->cm.type = NSS_WIFILI_STATS_CFG_MSG;
+ 		m->msg.scm.cfg = 1;
+-		ret = nss_msg_send(core, m,
++		ret = nss_mx_exchange(core, m,
+ 				   offsetof(struct nss_wifili_msg, msg) +
+ 				   sizeof(m->msg.scm));
+-		seq_printf(s, "%-14s rc %d response %u error %u\n", "stats:",
+-			   ret, m->cm.response, m->cm.error);
++		nss_wifili_stats_result(soc, ret, &m->cm);
++		if (ret || m->cm.response || m->cm.error)
++			seq_printf(s, "%-14s rc %d response %u error %u\n", "stats:",
++				   ret, m->cm.response, m->cm.error);
+ 		ret = 0;
+ 	}
+ out:
+ 	/* Nothing the firmware has been given rings for is left half
+ 	 * started: it is told to let them go, as on a reset.
+ 	 */
+-	if (!soc->started && inited)
++	if (!desc->external)
++		p->start_rc = soc->started ? 0 : ret;
++	if (!soc->started && inited) {
+ 		nss_wifili_soc_stop(core, soc);
+-	else if (!soc->started)
++	} else if (!soc->started && tx_count && !p->blocked) {
+ 		nss_wifili_txdesc_free(core, soc);
++	}
+ 	kfree(m);
+ 
+ 	return soc->started ? 0 : ret;
+@@ -2864,6 +2905,7 @@
+ 		struct nss_wifili_soc *soc = &nss_wifili_socs[i];
+ 
+ 		soc->started = false;
++		nss_wifili_stats_reset(soc);
+ 		memset(soc->txdesc, 0, sizeof(soc->txdesc));
+ 		soc->txpages = 0;
+ 		soc->txext = 0;

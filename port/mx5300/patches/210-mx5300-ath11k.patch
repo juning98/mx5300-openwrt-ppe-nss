@@ -1,0 +1,691 @@
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -364,6 +364,15 @@
+ 	u8 reg_max[ATH11K_NUM_PWR_LEVELS];
+ 	s8 tpe[ATH11K_NUM_PWR_LEVELS];
+ 	struct ath11k_chan_power_info chan_power_info[ATH11K_NUM_PWR_LEVELS];
++};
++
++/* AP announcement already submitted to WMI. Protected by conf_mutex. */
++struct ath11k_mx5300_mu {
++	u16 associated;
++	u16 he;
++	u8 ac[12];
++	u8 count;
++	bool valid;
+ };
+ 
+ struct ath11k_vif {
+@@ -414,6 +423,7 @@
+ 	struct cfg80211_bitrate_mask bitrate_mask;
+ 	struct delayed_work connection_loss_work;
+ 	struct work_struct bcn_tx_work;
++	struct ath11k_mx5300_mu mx_mu;
+ 	int num_legacy_stations;
+ 	int rtscts_prot_mode;
+ 	int txpower;
+@@ -587,6 +597,8 @@
+ 	bool aggr_mode;
+ #endif
+ 
++	/* 0 absent, 1 non-HE, 2 HE. Protected by conf_mutex. */
++	u8 mx_mu_class;
+ 	bool use_4addr_set;
+ 	u16 tcl_metadata;
+ 
+@@ -839,6 +851,7 @@
+ 	struct ath11k_cfr cfr;
+ #endif
+ 	bool cfr_enabled;
++	bool mx_be_profile;
+ };
+ 
+ struct ath11k_band_cap {
+@@ -1308,6 +1321,7 @@
+ 
+ extern const struct ce_pipe_config ath11k_target_ce_config_wlan_qcn9074[];
+ extern const struct service_to_pipe ath11k_target_service_to_ce_map_wlan_qcn9074[];
++bool ath11k_mx5300_tcl(struct ath11k_base *ab);
+ int ath11k_core_qmi_firmware_ready(struct ath11k_base *ab);
+ int ath11k_core_pre_init(struct ath11k_base *ab);
+ int ath11k_core_init(struct ath11k_base *ath11k);
+--- a/drivers/net/wireless/ath/ath11k/debugfs.c
++++ b/drivers/net/wireless/ath/ath11k/debugfs.c
+@@ -1466,6 +1466,29 @@
+ 	.llseek = default_llseek,
+ };
+ 
++/* Preserve the wifi-scripts eligibility contract without PPDU accounting. */
++static ssize_t ath11k_read_mx5300_tqm(struct file *file, char __user *user_buf,
++				      size_t count, loff_t *ppos)
++{
++	struct ath11k *ar = file->private_data;
++	char buf[40];
++	bool eligible;
++	int len;
++
++	eligible = ar->mx_be_profile && !READ_ONCE(ath11k_nss_host_tx) &&
++		   ar->hw->wiphy->bands[NL80211_BAND_5GHZ];
++	len = scnprintf(buf, sizeof(buf), "mx5300_r3 eligible_5g %u\n", eligible);
++
++	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
++}
++
++static const struct file_operations fops_mx5300_tqm = {
++	.open = simple_open,
++	.read = ath11k_read_mx5300_tqm,
++	.owner = THIS_MODULE,
++	.llseek = default_llseek,
++};
++
+ int ath11k_debugfs_register(struct ath11k *ar)
+ {
+ 	struct ath11k_base *ab = ar->ab;
+@@ -1481,6 +1504,10 @@
+ 	/* Create a symlink under ieee80211/phy* */
+ 	snprintf(buf, 100, "../../ath11k/%pd2", ar->debug.debugfs_pdev);
+ 	debugfs_create_symlink("ath11k", ar->hw->wiphy->debugfsdir, buf);
++
++	if (ar->mx_be_profile)
++		debugfs_create_file("mx5300_tqm", 0400, ar->debug.debugfs_pdev,
++				    ar, &fops_mx5300_tqm);
+ 
+ 	ath11k_debugfs_htt_stats_init(ar);
+ 
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -1250,12 +1250,10 @@
+ 					   u16 tag, u16 len, const void *ptr,
+ 					   void *data)
+ {
+-	struct htt_ppdu_stats_info *ppdu_info;
++	struct htt_ppdu_stats_info *ppdu_info = data;
+ 	struct htt_ppdu_user_stats *user_stats;
+ 	int cur_user;
+ 	u16 peer_id;
+-
+-	ppdu_info = data;
+ 
+ 	switch (tag) {
+ 	case HTT_PPDU_STATS_TAG_COMMON:
+@@ -1590,6 +1588,8 @@
+ 	u8 pdev_id;
+ 	u32 ppdu_id, len;
+ 
++	if (skb_headlen(skb) < sizeof(*msg))
++		return -EINVAL;
+ 	msg = (struct ath11k_htt_ppdu_stats_msg *)skb->data;
+ 	len = FIELD_GET(HTT_T2H_PPDU_STATS_INFO_PAYLOAD_SIZE, msg->info);
+ 	pdev_id = FIELD_GET(HTT_T2H_PPDU_STATS_INFO_PDEV_ID, msg->info);
+@@ -1602,6 +1602,11 @@
+ 		goto out;
+ 	}
+ 
++	if (len > skb_headlen(skb) - sizeof(*msg)) {
++		ret = -EINVAL;
++		goto out;
++	}
++
+ 	if (ath11k_debugfs_is_pktlog_lite_mode_enabled(ar))
+ 		trace_ath11k_htt_ppdu_stats(ar, skb->data, len);
+ 
+@@ -1615,7 +1620,7 @@
+ 	ppdu_info->ppdu_id = ppdu_id;
+ 	ret = ath11k_dp_htt_tlv_iter(ab, msg->data, len,
+ 				     ath11k_htt_tlv_ppdu_stats_parse,
+-				     (void *)ppdu_info);
++				     ppdu_info);
+ 	if (ret) {
+ 		ath11k_warn(ab, "Failed to parse tlv %d\n", ret);
+ 		goto out_unlock_data;
+--- a/drivers/net/wireless/ath/ath11k/hal_tx.c
++++ b/drivers/net/wireless/ath/ath11k/hal_tx.c
+@@ -4,6 +4,8 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
++#include "core.h"
++#include "debug.h"
+ #include "hal_desc.h"
+ #include "hal.h"
+ #include "hal_tx.h"
+@@ -106,6 +108,13 @@
+ 	u32 value;
+ 	int cnt = 0;
+ 
++	/* The MX5300 retail PDEV programs its TCL map from the simple
++	 * DSCP >> 3 table. The separately configurable VAP map and the
++	 * host classifier are not this table. Keep all register I/O intact.
++	 */
++	if (ath11k_mx5300_tcl(ab))
++		map = dscp_tid_map;
++
+ 	ctrl_reg_val = ath11k_hif_read32(ab, HAL_SEQ_WCSS_UMAC_TCL_REG +
+ 					 HAL_TCL1_RING_CMN_CTRL_REG);
+ 	/* Enable read/write access */
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -1620,6 +1620,201 @@
+ 	return ret;
+ }
+ 
++/* MX5300 216960: the SU sounding selector and AP MU-EDCA advertisement
++ * are independent. Setting this mask to zero at load keeps R5 behaviour.
++ */
++#define MX5300_HE_SU	BIT(0)
++#define MX5300_HE_MU	BIT(1)
++static unsigned int ath11k_mx5300_oem_he = MX5300_HE_SU | MX5300_HE_MU;
++module_param_named(mx5300_oem_he, ath11k_mx5300_oem_he, uint, 0444);
++MODULE_PARM_DESC(mx5300_oem_he, "MX5300 HE AP: 1 SU sounding, 2 mixed MU-EDCA, 3 both");
++
++static bool ath11k_mx5300_ap(struct ath11k_vif *arvif);
++static bool ath11k_mx5300_hk(struct ath11k_base *ab);
++
++static bool ath11k_mx5300_he(struct ath11k_vif *arvif, unsigned int feature)
++{
++	const struct ieee80211_bss_conf *conf = &arvif->vif->bss_conf;
++
++	return (ath11k_mx5300_oem_he & feature) && conf->he_support &&
++	       !conf->nontransmitted && !conf->ema_ap &&
++	       !rcu_access_pointer(conf->tx_bss_conf) &&
++	       ath11k_mx5300_ap(arvif) && ath11k_mx5300_hk(arvif->ar->ab);
++}
++
++/* Complete default AC records, starting after QoS Info. No overriding of
++ * hostapd custom MU-EDCA or WMM records. Order is BE, BK, VI, VO.
++ */
++static const u8 mx5300_mu_ac[] = {
++	0x08, 0xa9, 255, 0x2f, 0xa9, 255,
++	0x45, 0x75, 255, 0x65, 0x75, 255,
++};
++
++static const u8 mx5300_wmm_ac[] = {
++	0x03, 0xa4, 0, 0, 0x27, 0xa4, 0, 0,
++	0x42, 0x43, 94, 0, 0x62, 0x32, 47, 0,
++};
++
++/* Validate the entire IE stream before touching a byte. Keep length, TIM
++ * offsets, all unrelated elements, ACM and ECWmax. Do not edit protected,
++ * fragmented, injected, shared or non-linear frames.
++ */
++static u8 *ath11k_mx5300_mu_ie(struct ath11k_vif *arvif, struct sk_buff *skb,
++				bool beacon)
++{
++	static const u8 wmm[] = { 0x00, 0x50, 0xf2, 2, 1, 1 };
++	struct ieee80211_mgmt *mgmt = (void *)skb->data;
++	const u8 *addr = arvif->vif->addr;
++	u8 *p, *mu = NULL;
++	size_t off, left;
++	bool legacy = false;
++	__le16 fc;
++
++	if (skb->len < 24 || skb_is_nonlinear(skb) || skb_shared(skb) ||
++	    skb_cloned(skb))
++		return NULL;
++
++	fc = mgmt->frame_control;
++	if (fc & cpu_to_le16(IEEE80211_FCTL_PROTECTED | IEEE80211_FCTL_MOREFRAGS |
++			     IEEE80211_FCTL_ORDER | IEEE80211_FCTL_TODS |
++			     IEEE80211_FCTL_FROMDS) ||
++	    mgmt->seq_ctrl & cpu_to_le16(IEEE80211_SCTL_FRAG) ||
++	    !ether_addr_equal(mgmt->sa, addr) ||
++	    !ether_addr_equal(mgmt->bssid, addr))
++		return NULL;
++
++	if (beacon) {
++		if (!ieee80211_is_beacon(fc))
++			return NULL;
++		off = offsetof(struct ieee80211_mgmt, u.beacon.variable);
++	} else if (ieee80211_is_probe_resp(fc)) {
++		off = offsetof(struct ieee80211_mgmt, u.probe_resp.variable);
++	} else if (ieee80211_is_assoc_resp(fc) || ieee80211_is_reassoc_resp(fc)) {
++		off = offsetof(struct ieee80211_mgmt, u.assoc_resp.variable);
++		if (skb->len < off || mgmt->u.assoc_resp.status_code)
++			return NULL;
++	} else {
++		return NULL;
++	}
++	if (skb->len < off)
++		return NULL;
++	p = skb->data + off;
++	left = skb->len - off;
++	while (left >= 2) {
++		size_t len = p[1];
++
++		if (len > left - 2)
++			return NULL;
++		switch (p[0]) {
++		case WLAN_EID_FRAGMENT:
++		case WLAN_EID_MIC:
++		case WLAN_EID_MMIE:
++		case WLAN_EID_MULTIPLE_BSSID:
++		case WLAN_EID_FAST_BSS_TRANSITION:
++			return NULL;
++		case WLAN_EID_VENDOR_SPECIFIC:
++			if (len < sizeof(wmm) || memcmp(p + 2, wmm, sizeof(wmm)))
++				break;
++			if (legacy || len != 24 ||
++			    memcmp(p + 10, mx5300_wmm_ac, sizeof(mx5300_wmm_ac)))
++				return NULL;
++			legacy = true;
++			break;
++		case WLAN_EID_EXTENSION:
++			if (!len || p[2] == WLAN_EID_EXT_FILS_SESSION ||
++			    p[2] == WLAN_EID_EXT_FILS_KEY_CONFIRM ||
++			    p[2] == WLAN_EID_EXT_MULTIPLE_BSSID_CONFIGURATION)
++				return NULL;
++			if (p[2] != WLAN_EID_EXT_HE_MU_EDCA)
++				break;
++			if (mu || len != 14 ||
++			    memcmp(p + 4, mx5300_mu_ac, sizeof(mx5300_mu_ac)))
++				return NULL;
++			mu = p + 3;
++			break;
++		}
++		p += 2 + len;
++		left -= 2 + len;
++	}
++	return !left && legacy ? mu : NULL;
++}
++
++/* umac.ko ieee80211_estimate_dynamic_muedca_params. Integer interpolation
++ * is per association, not per packet. Empty/all-HE uses the native table.
++ */
++static void ath11k_mx5300_mu_values(const struct ath11k_mx5300_mu *state,
++				     u8 *ac)
++{
++	unsigned int i, n = state->associated, he = state->he;
++
++	memcpy(ac, mx5300_mu_ac, sizeof(mx5300_mu_ac));
++	if (!n || he >= n)
++		return;
++	for (i = 0; i < 4; i++, ac += 3) {
++		unsigned int aifs = mx5300_wmm_ac[i * 4] & 15;
++		unsigned int cw = mx5300_wmm_ac[i * 4 + 1] & 15;
++
++		aifs += ((ac[0] & 15) - aifs) * he / n;
++		cw += ((ac[1] & 15) - cw) * he / n;
++		ac[0] = (ac[0] & 0xf0) | aifs;
++		ac[1] = (ac[1] & 0xf0) | cw;
++		ac[2] = 40 + (255 - 40) * he / n;
++	}
++}
++
++/* Advertise a new generation only for a changed record, using the OEM
++ * modulo-15 progression. Stage the change on the temporary template. A
++ * failed WMI submit must leave Probe/Assoc responses on the previous set.
++ */
++static u8 *ath11k_mx5300_mu_beacon(struct ath11k_vif *arvif, struct sk_buff *skb)
++{
++	const struct ath11k_mx5300_mu *s = &arvif->mx_mu;
++	const u8 *old = s->valid ? s->ac : mx5300_mu_ac;
++	u8 *mu, count;
++
++	if (!ath11k_mx5300_he(arvif, MX5300_HE_MU))
++		return NULL;
++	mu = ath11k_mx5300_mu_ie(arvif, skb, true);
++	if (!mu)
++		return NULL;
++	ath11k_mx5300_mu_values(s, mu + 1);
++	count = s->valid ? s->count : (mu[0] & 15);
++	if (memcmp(old, mu + 1, sizeof(s->ac)))
++		count = (count + 1) % 15;
++	mu[0] = (mu[0] & 0xf0) | count;
++	return mu;
++}
++
++static void ath11k_mx5300_mu_commit(struct ath11k_vif *arvif, const u8 *mu, int ret)
++{
++	struct ath11k_mx5300_mu *s = &arvif->mx_mu;
++
++	if (ret)
++		return;
++	s->valid = !!mu;
++	if (mu) {
++		s->count = mu[0] & 15;
++		memcpy(s->ac, mu + 1, sizeof(s->ac));
++	}
++}
++
++static void ath11k_mx5300_mu_response(struct ath11k_vif *arvif, struct sk_buff *skb)
++{
++	const struct ath11k_mx5300_mu *s = &arvif->mx_mu;
++	u8 *mu;
++
++	if (!s->valid || !arvif->is_up ||
++	    !ath11k_mx5300_he(arvif, MX5300_HE_MU) ||
++	    (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_INJECTED) ||
++	    (ATH11K_SKB_CB(skb)->flags & ATH11K_SKB_CIPHER_SET))
++		return;
++	mu = ath11k_mx5300_mu_ie(arvif, skb, false);
++	if (mu) {
++		mu[0] = (mu[0] & 0xf0) | s->count;
++		memcpy(mu + 1, s->ac, sizeof(s->ac));
++	}
++}
++
+ static int ath11k_mac_setup_bcn_tmpl_mbssid(struct ath11k_vif *arvif,
+ 					    struct ath11k_vif *tx_arvif)
+ {
+@@ -1628,6 +1823,7 @@
+ 	struct ieee80211_hw *hw = ar->hw;
+ 	struct ieee80211_vif *vif = arvif->vif;
+ 	struct ieee80211_mutable_offsets offs = {};
++	u8 *mx_mu = NULL;
+ 	struct sk_buff *bcn;
+ 	int ret;
+ 
+@@ -1654,7 +1850,11 @@
+ 		goto free;
+ 	}
+ 
++	if (tx_arvif == arvif)
++		mx_mu = ath11k_mx5300_mu_beacon(arvif, bcn);
+ 	ret = ath11k_wmi_bcn_tmpl(ar, arvif->vdev_id, &offs, bcn, 0);
++	if (tx_arvif == arvif)
++		ath11k_mx5300_mu_commit(arvif, mx_mu, ret);
+ 	if (ret)
+ 		ath11k_warn(ab, "failed to submit beacon template command: %d\n",
+ 			    ret);
+@@ -1662,6 +1862,51 @@
+ free:
+ 	kfree_skb(bcn);
+ 	return ret;
++}
++
++/* Called only on successful ASSOC or final leave, under conf_mutex.
++ * Count association edges (not AUTHORIZED transitions or peer allocations).
++ * Remember the class taken at join even if mac80211 clears caps at leave.
++ */
++static void ath11k_mx5300_mu_station(struct ath11k_vif *arvif,
++				     struct ieee80211_sta *sta, bool join)
++{
++	struct ath11k_mx5300_mu *s = &arvif->mx_mu;
++	struct ieee80211_bss_conf *conf = &arvif->vif->bss_conf;
++	struct ath11k_sta *arsta = ath11k_sta_to_arsta(sta);
++	u8 next[sizeof(s->ac)];
++
++	lockdep_assert_held(&arvif->ar->conf_mutex);
++	if (join) {
++		if (arsta->mx_mu_class || !ath11k_mx5300_he(arvif, MX5300_HE_MU) ||
++		    s->associated == U16_MAX)
++			return;
++		arsta->mx_mu_class = sta->deflink.he_cap.has_he ? 2 : 1;
++		s->associated++;
++		if (arsta->mx_mu_class == 2)
++			s->he++;
++	} else {
++		if (!arsta->mx_mu_class)
++			return;
++		if (arsta->mx_mu_class == 2 && s->he)
++			s->he--;
++		if (s->associated)
++			s->associated--;
++		arsta->mx_mu_class = 0;
++	}
++
++	/* No extra beacon on CSA, BSS colour change or recovery. The next
++	 * normal template uses the new counts, including after an error.
++	 */
++	if (!s->valid || !arvif->is_up || !arvif->is_started ||
++	    !ath11k_mx5300_he(arvif, MX5300_HE_MU) ||
++	    conf->csa_active || conf->color_change_active ||
++	    arvif->do_not_send_tmpl || arvif->bcca_zero_sent ||
++	    test_bit(ATH11K_FLAG_CRASH_FLUSH, &arvif->ar->ab->dev_flags))
++		return;
++	ath11k_mx5300_mu_values(s, next);
++	if (memcmp(next, s->ac, sizeof(next)))
++		ath11k_mac_setup_bcn_tmpl_mbssid(arvif, arvif);
+ }
+ 
+ static int ath11k_mac_setup_bcn_tmpl(struct ath11k_vif *arvif)
+@@ -1710,6 +1955,149 @@
+ 	ath11k_mac_setup_bcn_tmpl(arvif);
+ }
+ 
++/* Linksys MX5300 (bronx), 1.1.12.216960. The firmware owns TX on the
++ * integrated radios. Use the target's VDEV aggregation TLV, not a mac80211
++ * host aggregation limit. Keep all changes out of the per-packet path.
++ */
++static bool ath11k_mx5300_oem_ap = true;
++module_param_named(mx5300_oem_ap, ath11k_mx5300_oem_ap, bool, 0444);
++MODULE_PARM_DESC(mx5300_oem_ap, "Use MX5300 OEM NSS AP aggregation and beacons");
++
++static bool ath11k_mx5300_board(struct ath11k_base *ab)
++{
++	return ath11k_mx5300_oem_ap && ab->nss_offload && !ath11k_nss_host_tx &&
++	       ab->hw_rev == ATH11K_HW_IPQ8074 &&
++	       ab->fw_mode == ATH11K_FIRMWARE_MODE_NORMAL &&
++	       of_machine_is_compatible("linksys,mx5300");
++}
++
++static bool ath11k_mx5300_soc(struct ath11k_base *ab)
++{
++	return ath11k_mx5300_board(ab) && ab->nss_soc >= 0;
++}
++
++static bool ath11k_mx5300_hk(struct ath11k_base *ab)
++{
++	static const char id[] = "WLAN.HK.2.9.0.1-02146-QCAHKSWPL_SILICONZ-1";
++	static const char prefix[] = "QC_IMAGE_VERSION_STRING=";
++	const char *build = ab->qmi.target.fw_build_id;
++
++	if (!strncmp(build, prefix, sizeof(prefix) - 1))
++		build += sizeof(prefix) - 1;
++	return !strcmp(build, id);
++}
++
++/* The TCL tables are programmed at DP allocation, after QMI capabilities
++ * but before PDEV creation assigns nss_soc. Leave the runtime AP gate
++ * above intact. A missing or different build ID keeps the previous map.
++ */
++bool ath11k_mx5300_tcl(struct ath11k_base *ab)
++{
++	return ath11k_mx5300_board(ab) && ath11k_mx5300_hk(ab);
++}
++
++static bool ath11k_mx5300_ap(struct ath11k_vif *arvif)
++{
++	return ath11k_mx5300_soc(arvif->ar->ab) &&
++	       arvif->nss_ifnum >= 0 && arvif->vdev_type == WMI_VDEV_TYPE_AP &&
++	       arvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE &&
++	       arvif->vif->type == NL80211_IFTYPE_AP && !arvif->vif->p2p;
++}
++
++/* PDEV mode is shared. Do not retune a live radio on template changes
++ * or when a second AP starts. Keep the legacy path on mixed radios.
++ * The inactive 0x61 interval is separate from HE VDEV mode 0x87.
++ */
++static bool ath11k_mx5300_pdev(struct ath11k_vif *arvif)
++{
++	struct ath11k *ar = arvif->ar;
++	struct ath11k_vif *other;
++	u8 id = ar->pdev->pdev_id;
++	bool live = false;
++	int ret;
++
++	static_assert(WMI_PDEV_PARAM_BEACON_TX_MODE == 7);
++	static_assert(WMI_BEACON_BURST_MODE == 1);
++	lockdep_assert_held(&ar->conf_mutex);
++
++	if (!ath11k_mx5300_ap(arvif))
++		return false;
++
++	list_for_each_entry(other, &ar->arvifs, list) {
++		if (other != arvif && !ath11k_mx5300_ap(other))
++			return false;
++		if (other->is_up)
++			live = true;
++	}
++	if (live)
++		return true;
++
++	ret = ath11k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_BEACON_TX_MODE,
++					WMI_BEACON_BURST_MODE, id);
++	if (ret) {
++		ath11k_warn(ar->ab, "MX5300 R3 pdev %u burst submit failed %d, using staggered\n",
++			    id, ret);
++		return false;
++	}
++
++	return true;
++}
++
++struct ath11k_mx5300_aggr_cmd {
++	u32 tlv_header;
++	u32 vdev_id;
++	u32 tx_size;
++	u32 rx_size;
++	u32 flags;
++};
++
++static void ath11k_mx5300_amsdu(struct ath11k_vif *arvif)
++{
++	struct ath11k *ar = arvif->ar;
++	struct ath11k_pdev_wmi *wmi = ar->wmi;
++	struct ath11k_mx5300_aggr_cmd *cmd;
++	struct sk_buff *skb;
++	int ret = -ENOMEM;
++
++	static_assert(WMI_VDEV_SET_CUSTOM_AGGR_SIZE_CMDID == 0x5019);
++	static_assert(WMI_TAG_VDEV_SET_CUSTOM_AGGR_SIZE_CMD == 0x20e);
++	static_assert(sizeof(*cmd) == 20);
++	lockdep_assert_held(&ar->conf_mutex);
++
++	if (!ath11k_mx5300_ap(arvif))
++		return;
++
++	/* Only the pinned HK build was checked for this command. QMI can
++	 * return the ID with or without the QC_IMAGE_VERSION_STRING prefix.
++	 */
++	if (!ath11k_mx5300_hk(ar->ab)) {
++		ath11k_warn(ar->ab, "MX5300 R3 vdev %u unknown WLAN build, keeping aggregation defaults\n",
++			    arvif->vdev_id);
++		return;
++	}
++
++	skb = ath11k_wmi_alloc_skb(wmi->wmi_ab, sizeof(*cmd));
++	if (skb) {
++		cmd = (void *)skb->data;
++		cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_VDEV_SET_CUSTOM_AGGR_SIZE_CMD) |
++				  FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
++		cmd->vdev_id = arvif->vdev_id;
++		cmd->tx_size = 3;
++		cmd->rx_size = 0;
++		/* Bit 2 selects A-MSDU, bit 4 masks RX. Bits 3 and 5
++		 * stay clear: apply TX size to all four access categories.
++		 */
++		cmd->flags = BIT(2) | BIT(4);
++
++		ret = ath11k_wmi_cmd_send(wmi, skb, WMI_VDEV_SET_CUSTOM_AGGR_SIZE_CMDID);
++		if (ret)
++			dev_kfree_skb(skb);
++	}
++	if (ret)
++		ath11k_warn(ar->ab, "MX5300 R3 vdev %u amsdu submit failed %d\n",
++			    arvif->vdev_id, ret);
++}
++
+ static void ath11k_control_beaconing(struct ath11k_vif *arvif,
+ 				     struct ieee80211_bss_conf *info)
+ {
+@@ -1741,6 +2129,7 @@
+ 
+ 	ether_addr_copy(arvif->bssid, info->bssid);
+ 
++	ath11k_mx5300_amsdu(arvif);
+ 	tx_arvif = ath11k_mac_get_tx_arvif(arvif);
+ 	ret = ath11k_wmi_vdev_up(arvif->ar, arvif->vdev_id, arvif->aid,
+ 				 arvif->bssid,
+@@ -3003,6 +3392,7 @@
+ {
+ 	struct ath11k *ar = arvif->ar;
+ 	u32 param, value;
++	bool oem;
+ 	int ret;
+ 
+ 	if (!arvif->vif->bss_conf.he_support)
+@@ -3035,10 +3425,20 @@
+ 		return false;
+ 	}
+ 
++	/* On 8074v2 the OEM sets HE SU, non-triggered. Keep the negotiated
++	 * 0x8002 mask, including both OFDMA directions, independent of 0x87.
++	 */
++	static_assert(WMI_VDEV_PARAM_SET_HEMU_MODE == 0x8002);
++	static_assert(WMI_VDEV_PARAM_SET_HE_SOUNDING_MODE == 0x87);
++	static_assert(HE_VHT_SOUNDING_MODE == BIT(0));
++	static_assert(HE_TRIG_NONTRIG_SOUNDING_MODE == BIT(3));
++	oem = ath11k_mx5300_he(arvif, MX5300_HE_SU);
+ 	param = WMI_VDEV_PARAM_SET_HE_SOUNDING_MODE;
+ 	value =	FIELD_PREP(HE_VHT_SOUNDING_MODE, HE_VHT_SOUNDING_MODE_ENABLE) |
+ 		FIELD_PREP(HE_TRIG_NONTRIG_SOUNDING_MODE,
+ 			   HE_TRIG_NONTRIG_SOUNDING_MODE_ENABLE);
++	if (oem)
++		value &= ~HE_TRIG_NONTRIG_SOUNDING_MODE;
+ 	ret = ath11k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
+ 					    param, value);
+ 	if (ret) {
+@@ -3597,7 +3997,9 @@
+ 				   arvif->beacon_interval, arvif->vdev_id);
+ 	}
+ 
+-	if (changed & BSS_CHANGED_BEACON) {
++	if (((changed & BSS_CHANGED_BEACON) ||
++	     ((changed & BSS_CHANGED_BEACON_ENABLED) && info->enable_beacon &&
++	      ath11k_mx5300_ap(arvif))) && !ath11k_mx5300_pdev(arvif)) {
+ 		param_id = WMI_PDEV_PARAM_BEACON_TX_MODE;
+ 		param_value = WMI_BEACON_STAGGERED_MODE;
+ 		ret = ath11k_wmi_pdev_set_param(ar, param_id,
+@@ -3609,7 +4011,9 @@
+ 			ath11k_dbg(ar->ab, ATH11K_DBG_MAC,
+ 				   "Set staggered beacon mode for VDEV: %d\n",
+ 				   arvif->vdev_id);
+-
++	}
++
++	if (changed & BSS_CHANGED_BEACON) {
+ 		if (!arvif->do_not_send_tmpl || !arvif->bcca_zero_sent) {
+ 			ret = ath11k_mac_setup_bcn_tmpl(arvif);
+ 			if (ret)
+@@ -6602,6 +7006,7 @@
+ 					   ret);
+ 			}
+ 
++			ath11k_mx5300_mu_response(arvif, skb);
+ 			ret = ath11k_mac_mgmt_tx_wmi(ar, arvif, skb);
+ 			if (ret) {
+ 				ath11k_warn(ar->ab, "failed to tx mgmt frame, vdev_id %d :%d\n",
+@@ -8174,6 +8579,7 @@
+ 			ath11k_warn(ab, "failed to update bcn tmpl during csa: %d\n",
+ 				    ret);
+ 
++		ath11k_mx5300_amsdu(arvif);
+ 		tx_arvif = ath11k_mac_get_tx_arvif(arvif);
+ 		ret = ath11k_wmi_vdev_up(arvif->ar, arvif->vdev_id, arvif->aid,
+ 					 arvif->bssid,
+@@ -10459,6 +10865,15 @@
+ 				    sta->addr);
+ 	}
+ 
++	if (vif->type == NL80211_IFTYPE_AP) {
++		if (!ret && old_state == IEEE80211_STA_AUTH &&
++		    new_state == IEEE80211_STA_ASSOC)
++			ath11k_mx5300_mu_station(arvif, sta, true);
++		else if (old_state == IEEE80211_STA_ASSOC &&
++			 new_state == IEEE80211_STA_AUTH)
++			ath11k_mx5300_mu_station(arvif, sta, false);
++	}
++
+ 	/* mac80211 may not be failed on the way down. A firmware that has
+ 	 * gone took the station's state with it, removing the station clears
+ 	 * the host's record whatever the command returned, and the recovery
+@@ -11146,6 +11561,8 @@
+ 		ar->hw->wiphy->ext_features[ft / 8] &= ~BIT(ft % 8);
+ 	}
+ 
++	/* wifi-scripts uses this eligibility bit before bringing up the AP. */
++	ar->mx_be_profile = ath11k_mx5300_soc(ab) && ath11k_mx5300_hk(ab);
+ 	ret = ieee80211_register_hw(ar->hw);
+ 	if (ret) {
+ 		ath11k_err(ar->ab, "ieee80211 registration failed: %d\n", ret);

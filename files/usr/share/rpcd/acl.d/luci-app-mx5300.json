@@ -1,0 +1,6 @@
+{
+  "luci-app-mx5300": {
+    "description": "读取 MX5300 硬件加速和 CPU 统计",
+    "read": { "ubus": { "mx5300": [ "status", "table" ] } }
+  }
+}

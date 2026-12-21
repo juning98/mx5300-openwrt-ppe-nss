@@ -1,0 +1,33 @@
+--- a/usr/share/ucode/wifi/hostapd.uc
++++ b/usr/share/ucode/wifi/hostapd.uc
+@@ -139,6 +139,20 @@
+ 	}
+ }
+ 
++/* 216960 AP BE TXOP. The driver identifies both the board and the
++ * running IPQ8074 NSS/HK profile. Leave an explicit tx_burst alone.
++ * Unknown firmware, missing debugfs or a different radio keep 2.0.
++ */
++function mx5300_be_default(config) {
++	if (config.band != '5g' || !match(config.phy ?? '', /^phy[0-9]+$/))
++		return '2.0';
++
++	let path = '/sys/kernel/debug/ieee80211/' + config.phy + '/ath11k/mx5300_tqm';
++	let state = fs.readfile(path) ?? '';
++
++	return index(state, 'mx5300_r3 eligible_5g 1\n') == 0 ? '0.0' : '2.0';
++}
++
+ function device_htmode_append(config) {
+ 	config.channel_offset = config.band == '6g' ? 1 : 0;
+ 
+@@ -311,7 +325,8 @@
+ 			config.short_gi_160 = 0;
+ 		}
+ 
+-		set_default(config, 'tx_queue_data2_burst', '2.0');
++		if (config.tx_queue_data2_burst == null)
++			set_default(config, 'tx_queue_data2_burst', mx5300_be_default(config));
+ 
+ 		let vht_capab = phy_capabilities.vht_capa;
+ 

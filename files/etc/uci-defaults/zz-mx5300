@@ -1,0 +1,42 @@
+#!/bin/sh
+# First boot after a clean installation. Preserve future changes on sysupgrade.
+[ "$(cat /tmp/sysinfo/board_name)" = 'linksys,mx5300' ] || exit 1
+[ -e /tmp/mx5300-keep ] && exit 0
+[ "$(uci -q get network.globals.mx5300_defaults)" = 1 ] && exit 0
+[ "$(uci -q get network.lan)" = interface ] || exit 1
+[ "$(uci -q get network.wan)" = interface ] || exit 1
+[ "$(uci -q get network.wan6)" = interface ] || exit 1
+[ "$(uci -q get dhcp.lan)" = dhcp ] || exit 1
+[ "$(uci -q get system.@system[0])" = system ] || exit 1
+
+uci batch <<'EOF'
+set network.lan.ip6assign='64'
+set network.wan.proto='dhcp'
+set network.wan.device='wan'
+set network.wan6.proto='dhcpv6'
+set network.wan6.device='wan'
+set network.wan6.reqaddress='try'
+set network.wan6.reqprefix='auto'
+set network.wan6.delegate='1'
+set dhcp.lan.dhcpv4='server'
+set dhcp.lan.ra='server'
+set dhcp.lan.dhcpv6='server'
+set dhcp.lan.ra_slaac='1'
+set dhcp.lan.ignore='0'
+set firewall.@defaults[0].flow_offloading='1'
+set firewall.@defaults[0].flow_offloading_hw='1'
+set luci.main.lang='zh_cn'
+set nss-wifi.general.offload='1'
+set nss-wifi.general.firmware='12.5'
+set sqm.@queue[0].enabled='0'
+set sqm.@queue[0].interface='wan'
+set sqm.@queue[0].script='hw_ppe.qos'
+set sqm.@queue[0].qdisc='fq_codel'
+set sqm.@queue[0].upload='0'
+set sqm.@queue[0].download='0'
+EOF
+for pkg in network dhcp firewall system luci nss-wifi sqm; do
+    uci commit "$pkg" || exit 1
+done
+[ -n "$(uci -q get network.lan.ipaddr)" ] || exit 1
+uci set network.globals.mx5300_defaults='1' && uci commit network
